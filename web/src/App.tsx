@@ -569,8 +569,16 @@ export default function App() {
     const box = stageBoxRef.current;
     if (!box) return;
     const rect = box.getBoundingClientRect();
-    const nx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    const ny = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+    const sx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const sy = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+    // Invert contain-fit mapping in 1:1 / 9:16 modes so click-to-focus hits the true image pixel
+    const canvasAspect = canvasSize.width / Math.max(1, canvasSize.height);
+    const imgAspect = imgSize.width / Math.max(1, imgSize.height);
+    const scaleX = canvasAspect > imgAspect ? canvasAspect / imgAspect : 1.0;
+    const scaleY = canvasAspect > imgAspect ? 1.0 : imgAspect / canvasAspect;
+    const nx = (sx - 0.5) * scaleX + 0.5;
+    const ny = (sy - 0.5) * scaleY + 0.5;
+    if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return;
     focusAtUv(nx, ny);
   };
 
@@ -998,10 +1006,10 @@ export default function App() {
                     <p className="text-[10.5px] text-zinc-400">
                       Inside this box: parallax warp = 0, bokeh locked sharp, softer specular. Guide hides automatically on export.
                     </p>
-                    <Slider label="Guard Left" value={protectX0} min={0} max={0.9} step={0.01} fmt={(v) => `${Math.round(v * 100)}%`} onChange={setProtectX0} />
-                    <Slider label="Guard Right" value={protectX1} min={0.1} max={1} step={0.01} fmt={(v) => `${Math.round(v * 100)}%`} onChange={setProtectX1} />
-                    <Slider label="Guard Top" value={protectY0} min={0} max={0.9} step={0.01} fmt={(v) => `${Math.round(v * 100)}%`} onChange={setProtectY0} />
-                    <Slider label="Guard Bottom" value={protectY1} min={0.1} max={1} step={0.01} fmt={(v) => `${Math.round(v * 100)}%`} onChange={setProtectY1} />
+                    <Slider label="Guard Left" value={protectX0} min={0} max={0.9} step={0.01} fmt={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setProtectX0(Math.min(v, protectX1 - 0.04))} />
+                    <Slider label="Guard Right" value={protectX1} min={0.1} max={1} step={0.01} fmt={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setProtectX1(Math.max(v, protectX0 + 0.04))} />
+                    <Slider label="Guard Top" value={protectY0} min={0} max={0.9} step={0.01} fmt={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setProtectY0(Math.min(v, protectY1 - 0.04))} />
+                    <Slider label="Guard Bottom" value={protectY1} min={0.1} max={1} step={0.01} fmt={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setProtectY1(Math.max(v, protectY0 + 0.04))} />
                     <Slider label="Edge Feather" value={protectFeather} min={0.01} max={0.12} step={0.005} fmt={(v) => `${Math.round(v * 100)}%`} onChange={setProtectFeather} />
                   </div>
                 )}
@@ -1031,9 +1039,9 @@ export default function App() {
                     Z-Type overlay is paused in Product-Safe mode to keep product labels uncluttered. Switch to 3D Studio to enable.
                   </p>
                 )}
-                <label className="flex cursor-pointer items-center justify-between rounded border border-zinc-800 bg-zinc-950 px-3 py-2">
+                <label className={`flex items-center justify-between rounded border border-zinc-800 bg-zinc-950 px-3 py-2 ${productSafe ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}>
                   <span className="font-medium text-zinc-200">Enable Z-Depth Text</span>
-                  <input type="checkbox" checked={textEnabled} onChange={(e) => setTextEnabled(e.target.checked)} className="accent-amber-400" />
+                  <input type="checkbox" disabled={productSafe} checked={textEnabled} onChange={(e) => setTextEnabled(e.target.checked)} className="accent-amber-400" />
                 </label>
                 <div>
                   <label htmlFor="editorial-text-input" className="mb-1 block font-mono text-[11px] uppercase tracking-wider text-zinc-400">
@@ -1062,7 +1070,7 @@ export default function App() {
               <div className="space-y-4">
                 <div className="space-y-2.5 rounded-lg border border-zinc-800 bg-zinc-950 p-3">
                   <div className="flex items-center gap-1.5 font-mono text-[11px] font-bold uppercase text-amber-300">
-                    <Film className="h-3.5 w-3.5" /> Video Export (.WebM)
+                    <Film className="h-3.5 w-3.5" /> Video Export ({mp4Mime && webmMime ? '.MP4 / .WebM' : mp4Mime ? '.MP4' : '.WebM'})
                   </div>
                   <div className="grid grid-cols-3 gap-1" role="group" aria-label="Aspect ratio">
                     {([
@@ -1140,9 +1148,13 @@ export default function App() {
                     <Camera className="h-3.5 w-3.5 text-sky-400" /> Export PNG ({canvasSize.width}×{canvasSize.height})
                   </button>
                   <div className="font-mono text-[10px] text-zinc-400">
-                    {mp4Mime
+                    {mp4Mime && webmMime
                       ? 'Browser supports native MP4 + WebM export.'
-                      : 'Native export is WebM (convert via ffmpeg for MP4). iOS/Safari falls back to PNG & STL.'}
+                      : mp4Mime
+                      ? 'Browser supports native MP4 export (WebM unavailable).'
+                      : webmMime
+                      ? 'Native export is WebM (convert via ffmpeg for MP4). iOS/Safari falls back to PNG & STL.'
+                      : 'Video MediaRecorder unavailable in this browser; PNG & STL exports remain active.'}
                   </div>
                 </div>
 

@@ -35,7 +35,7 @@ async function detectWebGpu(): Promise<boolean> {
 
 function isNetworkError(err: unknown): boolean {
   const text = err instanceof Error ? err.message : String(err);
-  return /offline|failed to fetch|networkerror|load failed|cors|err_internet|enotfound|typeerror|404|403|5\d\d/i.test(text);
+  return /\b(offline|failed to fetch|networkerror|load failed|cors|err_internet|enotfound)\b|\b(?:http|status(?:\s+code)?)\s*[:=]?\s*(?:403|404|5\d{2})\b/i.test(text);
 }
 
 async function initPipeline(): Promise<any> {

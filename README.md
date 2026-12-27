@@ -1,6 +1,6 @@
 # LumaDepth
 
-**Relight photos locally in one browser tab — drag virtual lights across estimated surface normals, protect product labels in Product-Safe Mode so fine print stays razor-sharp, click to refocus bokeh, slide headlines *behind* foreground subjects, export `.WebM` clips, or download a watertight binary `.STL` relief/lithophane. Zero install. Zero photo uploads. Zero watermarks.**
+**Relight photos locally in one browser tab — drag virtual lights across estimated surface normals, protect product labels in Product-Safe Mode so fine print stays razor-sharp, click to refocus bokeh, slide headlines *behind* foreground subjects, export `.MP4`/`.WebM` clips, or download a watertight binary `.STL` relief/lithophane. Zero install. Zero photo uploads. Zero watermarks.**
 
 > **Live Studio (`v0.2.0`):** [https://jaimecab.github.io/LumaDepth/](https://jaimecab.github.io/LumaDepth/)  
 > Deep-link examples: [`?scene=alpine`](https://jaimecab.github.io/LumaDepth/?scene=alpine) · [`?mode=product`](https://jaimecab.github.io/LumaDepth/?mode=product)
@@ -72,11 +72,8 @@ Measured across **8 real Wikimedia Commons photos** (6 active + 2 unseen holdout
 | `willthehuman/depth-of-field-studio` | No | No | Yes (metric) | No | No | No (Python + Depth Pro) |
 
 > **Honest scope & runtime notes:**
-> - **Monocular depth limits:** `Depth Anything V2 Small` works best on clear foreground/background separation. Very thin hair, transparent glass, and mirror reflections can show halo artifacts around depth edges.
-> - **Network requests:** Built-in showcase scenes need no model download. Running AI depth on your own photo fetches quantized model weights from Hugging Face Hub (~25–50 MB depending on backend) into browser cache; your photo itself is never uploaded.
-> - **Browser video export:** Most iOS/Safari versions lack WebM `MediaRecorder` support; PNG and binary `.STL` export remain available everywhere.
-> - **GitHub Pages WASM bundling:** GitHub Pages serves `main:/docs` without COOP/COEP headers, so the worker runs single-threaded WASM (`numThreads = 1`) when `!crossOriginIsolated`. The Vite-emitted `ort-wasm-simd-threaded.jsep-*.wasm` (`21.6 MB`) is kept in `docs/assets/` so Pages deployments work without external CDN mismatches. An Actions workflow template is included in [`docs-ci.yml.example`](./docs-ci.yml.example).
 > - **3D printing:** Geometry is mathematically closed 2-manifold (`open_edges=0`, `duplicate_edges=0`, positive signed volume); inspect overhangs/thickness in your slicer (PrusaSlicer / Bambu Studio / OrcaSlicer) before printing.
+> - **See the *Honest scope & limitations* block above** for estimated normals, difficult subjects, warm backdrop tint, browser/iOS compatibility, and GitHub Pages WASM bundling.
 
 ---
 

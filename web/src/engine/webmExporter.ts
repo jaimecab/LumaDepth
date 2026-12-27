@@ -17,9 +17,13 @@ export interface VideoMimeInfo {
 export function detectMp4Mime(): string | null {
   if (typeof window === 'undefined' || !('MediaRecorder' in window)) return null;
   return (
-    ['video/mp4;codecs=avc1.42E01E', 'video/mp4;codecs=avc1', 'video/mp4'].find((m) =>
-      MediaRecorder.isTypeSupported(m)
-    ) || null
+    [
+      'video/mp4;codecs=avc1.640028',
+      'video/mp4;codecs=avc1.42E028',
+      'video/mp4;codecs=avc1.42E01F',
+      'video/mp4;codecs=avc1',
+      'video/mp4',
+    ].find((m) => MediaRecorder.isTypeSupported(m)) || null
   );
 }
 
@@ -159,11 +163,10 @@ export async function exportParallaxWebm(
       stage.render(applyMotionFrame(baseParams, preset, t));
       await new Promise((r) => requestAnimationFrame(r));
     }
-    // Explicitly render closing frame t=1.0 (= exact t=0.0) before stopping
+    // Explicitly render closing frame t=1.0 (= exact t=0.0) and wait >1 capture frame (33ms) before stopping
     if (rec.state !== 'inactive' && !recError) {
       stage.render(applyMotionFrame(baseParams, preset, 1.0));
-      await new Promise((r) => requestAnimationFrame(r));
-      await new Promise((r) => requestAnimationFrame(r));
+      await new Promise((r) => window.setTimeout(r, 45));
       rec.stop();
     }
     const blob = await done;

@@ -110,9 +110,9 @@ float computeProtectMask(vec2 uv) {
   if (uProductSafe < 0.5) return 0.0;
   float f = max(0.005, uProtectFeather);
   float left   = smoothstep(uProtectRect.x - f, uProtectRect.x + f, uv.x);
-  float right  = smoothstep(uProtectRect.z + f, uProtectRect.z - f, uv.x);
+  float right  = 1.0 - smoothstep(uProtectRect.z - f, uProtectRect.z + f, uv.x);
   float top    = smoothstep(uProtectRect.y - f, uProtectRect.y + f, uv.y);
-  float bottom = smoothstep(uProtectRect.w + f, uProtectRect.w - f, uv.y);
+  float bottom = 1.0 - smoothstep(uProtectRect.w - f, uProtectRect.w + f, uv.y);
   return clamp(left * right * top * bottom, 0.0, 1.0);
 }
 
@@ -214,7 +214,7 @@ void main() {
     return;
   }
 
-  float vig = smoothstep(1.18, 0.42, length((imgUv - 0.5) * vec2(1.22, 1.12)));
+  float vig = 1.0 - smoothstep(0.42, 1.18, length((imgUv - 0.5) * vec2(1.22, 1.12)));
   vec3 baseCol = texture(uColor, uv).rgb;
   if (uViewMode == 3 && imgUv.x < uSplitX) {
     vec3 orig = texture(uColor, imgUv).rgb * mix(0.90, 1.0, vig);
@@ -272,7 +272,8 @@ void main() {
   float dist = length(lightVec);
   vec3 L = lightVec / max(dist, 1e-4);
   vec3 V = vec3(0.0, 0.0, 1.0);
-  vec3 H = normalize(L + V);
+  vec3 hv = L + V;
+  vec3 H = length(hv) > 1e-4 ? normalize(hv) : V;
   float atten = 1.0 / (1.0 + dist * dist * 0.9);
 
   float diff = max(dot(normal, L), 0.0);
