@@ -35,10 +35,13 @@ async function detectWebGpu(): Promise<boolean> {
 
 function isNetworkError(err: unknown): boolean {
   const text = err instanceof Error ? err.message : String(err);
-  return /failed to fetch|networkerror|load failed|cors|err_internet|enotfound|404|403|5\d\d/i.test(text);
+  return /offline|failed to fetch|networkerror|load failed|cors|err_internet|enotfound|typeerror|404|403|5\d\d/i.test(text);
 }
 
 async function initPipeline(): Promise<any> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('Browser is offline — cannot download Depth Anything V2 weights from Hugging Face.');
+  }
   const hasWebGpu = await detectWebGpu();
   activeDevice = hasWebGpu ? 'webgpu' : 'wasm';
   self.postMessage({

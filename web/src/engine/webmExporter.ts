@@ -1,11 +1,27 @@
 /**
- * Safe VP9/VP8 WebM 3D Spatial Parallax & Product Light Sweep Video Exporter (MediaRecorder).
- * Includes try/finally cleanup, MediaStream track guarantees, rec.onerror abort,
- * stop timeout, 0-byte blob rejection, and resting-frame restoration.
+ * Safe MP4/WebM 3D Spatial Parallax & Product Light Sweep Video Exporter (MediaRecorder).
+ * - All 5 motion presets use strictly C1-periodic closed trajectories: f(0) = f(1) and f'(0) = f'(1).
+ * - Renders exact t=0 frame BEFORE rec.start() and closing t=1 frame BEFORE rec.stop()
+ *   so frame 0 matches the final frame seamlessly on every loop.
+ * - Supports native browser MP4 (H.264/AVC) when MediaRecorder reports support, with WebM fallback.
  */
 import type { RenderParams, WebGLDepthStage } from './webglStage';
 
 export type MotionPreset = 'orbit' | 'dolly' | 'breathing' | 'light-sweep' | 'product-sweep';
+
+export interface VideoMimeInfo {
+  mime: string;
+  ext: 'mp4' | 'webm';
+}
+
+export function detectMp4Mime(): string | null {
+  if (typeof window === 'undefined' || !('MediaRecorder' in window)) return null;
+  return (
+    ['video/mp4;codecs=avc1.42E01E', 'video/mp4;codecs=avc1', 'video/mp4'].find((m) =>
+      MediaRecorder.isTypeSupported(m)
+    ) || null
+  );
+}
 
 export function detectWebmMime(): string | null {
   if (typeof window === 'undefined' || !('MediaRecorder' in window)) return null;
@@ -16,40 +32,52 @@ export function detectWebmMime(): string | null {
   );
 }
 
-/** Shared deterministic motion curve used by live preview and WebM export. */
+export function detectVideoMime(): VideoMimeInfo | null {
+  const mp4 = detectMp4Mime();
+  if (mp4) return { mime: mp4, ext: 'mp4' };
+  const webm = detectWebmMime();
+  if (webm) return { mime: webm, ext: 'webm' };
+  return null;
+}
+
+/** Shared strictly C1-periodic closed motion curve used by live preview and video export. */
 export function applyMotionFrame(
   base: RenderParams,
   preset: MotionPreset,
   t: number // 0..1 normalized loop position
 ): RenderParams {
-  const ang = t * Math.PI * 2;
+  const u = Math.max(0, Math.min(1, t));
+  const ang = u * Math.PI * 2;
+  const s = 0.5 - 0.5 * Math.cos(ang); // smooth 0 -> 1 -> 0, s(0)=s(1)=0, s'(0)=s'(1)=0
   const p: RenderParams = { ...base, showReticle: false, showProtectOverlay: false };
   if (preset === 'orbit') {
     p.camX = Math.sin(ang) * 0.65;
     p.camY = Math.cos(ang) * 0.35;
     p.camZoom = 1.07;
   } else if (preset === 'dolly') {
-    p.camX = Math.sin(ang * 0.5) * 0.2;
-    p.camZoom = 1.02 + Math.sin(t * Math.PI) * 0.14;
+    p.camX = Math.sin(ang) * s * 0.24;
+    p.camZoom = 1.02 + s * 0.14;
   } else if (preset === 'breathing') {
-    p.camX = Math.sin(ang) * 0.28;
-    p.camY = Math.sin(ang * 0.5) * 0.18;
-    p.focusZ = 0.25 + Math.sin(t * Math.PI) * 0.6;
+    p.camX = Math.sin(ang) * s * 0.32;
+    p.camY = (0.5 - 0.5 * Math.cos(ang * 2)) * 0.10;
+    p.focusZ = 0.25 + s * 0.6;
     p.camZoom = 1.05;
   } else if (preset === 'product-sweep') {
-    // Seamless 6s loop designed for product shots: gentle studio light arc across estimated normals
-    // + ultra-subtle global zoom (<= 2.5%) with zero aggressive perspective warp.
-    const sweep = 0.5 - 0.5 * Math.cos(ang); // smooth 0 -> 1 -> 0 loop
-    p.lightX = 0.12 + sweep * 0.76;
-    p.lightY = 0.20 + Math.sin(ang) * 0.10;
-    p.lightZ = 0.62;
-    p.camX = Math.sin(ang) * 0.12;
+    // Strictly closed C1-periodic 6s loop for product shots:
+    // - Foreground label stays pixel-locked (camZoom=1.0, pMask=1 in shader)
+    // - Background shifts smoothly with real AI depth parallax (camX = sin(ang)*s*0.55)
+    // - Studio light arcs smoothly across estimated 3D normals
+    p.lightX = 0.10 + s * 0.80;
+    p.lightY = 0.22 + Math.sin(ang) * s * 0.12;
+    p.lightZ = 0.60;
+    p.camX = Math.sin(ang) * s * 0.55;
     p.camY = 0;
-    p.camZoom = 1.0 + sweep * 0.024;
+    p.camZoom = 1.0;
   } else {
-    p.lightX = 0.15 + t * 0.7;
-    p.lightY = 0.22 + Math.sin(t * Math.PI) * 0.25;
-    p.camX = (t - 0.5) * 0.32;
+    // light-sweep (strictly closed loop, no linear t jump)
+    p.lightX = 0.14 + s * 0.72;
+    p.lightY = 0.22 + Math.sin(ang) * s * 0.18;
+    p.camX = Math.sin(ang) * s * 0.24;
     p.camZoom = 1.04;
   }
   return p;
@@ -60,10 +88,15 @@ export async function exportParallaxWebm(
   stage: WebGLDepthStage,
   baseParams: RenderParams,
   preset: MotionPreset,
-  durationMs = 6000
-): Promise<{ blob: Blob; size: number; hdr: string; mime: string }> {
-  const mime = detectWebmMime();
-  if (!mime) throw new Error('WebM MediaRecorder unsupported in this browser.');
+  durationMs = 6000,
+  preferredMime?: string
+): Promise<{ blob: Blob; size: number; hdr: string; mime: string; ext: 'mp4' | 'webm' }> {
+  const chosenMime =
+    preferredMime && typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(preferredMime)
+      ? preferredMime
+      : detectWebmMime();
+  if (!chosenMime) throw new Error('Video MediaRecorder unsupported in this browser.');
+  const ext: 'mp4' | 'webm' = chosenMime.startsWith('video/mp4') ? 'mp4' : 'webm';
   const safeDuration = Math.max(100, Math.min(15_000, Number.isFinite(durationMs) ? durationMs : 6000));
 
   let stream: MediaStream | null = null;
@@ -72,8 +105,12 @@ export async function exportParallaxWebm(
   let recError: Error | null = null;
 
   try {
+    // Ensure canvas holds exact closed-loop t=0 BEFORE MediaRecorder captures frame 0
+    stage.render(applyMotionFrame(baseParams, preset, 0));
+    await new Promise((r) => requestAnimationFrame(r));
+
     stream = canvas.captureStream(30);
-    rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 6_000_000 });
+    rec = new MediaRecorder(stream, { mimeType: chosenMime, videoBitsPerSecond: 6_000_000 });
     const chunks: Blob[] = [];
     const done = new Promise<Blob>((resolve, reject) => {
       let settled = false;
@@ -93,7 +130,7 @@ export async function exportParallaxWebm(
         if (recError) {
           finishReject(recError);
         } else {
-          finishResolve(new Blob(chunks, { type: mime }));
+          finishResolve(new Blob(chunks, { type: chosenMime }));
         }
       };
       rec!.onerror = (ev) => {
@@ -122,14 +159,20 @@ export async function exportParallaxWebm(
       stage.render(applyMotionFrame(baseParams, preset, t));
       await new Promise((r) => requestAnimationFrame(r));
     }
-    if (rec.state !== 'inactive') rec.stop();
+    // Explicitly render closing frame t=1.0 (= exact t=0.0) before stopping
+    if (rec.state !== 'inactive' && !recError) {
+      stage.render(applyMotionFrame(baseParams, preset, 1.0));
+      await new Promise((r) => requestAnimationFrame(r));
+      await new Promise((r) => requestAnimationFrame(r));
+      rec.stop();
+    }
     const blob = await done;
     if (blob.size === 0) {
-      throw new Error('Recorded WebM video was empty (0 bytes).');
+      throw new Error('Recorded video was empty (0 bytes).');
     }
     const u8 = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
     const hdr = [...u8].map((b) => b.toString(16).padStart(2, '0')).join('');
-    return { blob, size: blob.size, hdr, mime };
+    return { blob, size: blob.size, hdr, mime: chosenMime, ext };
   } finally {
     if (stopTimer !== null) window.clearTimeout(stopTimer);
     if (rec && rec.state !== 'inactive') {

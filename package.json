@@ -1,6 +1,6 @@
 {
   "name": "lumadepth",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-install browser AI 3D Depth Photo Studio: live WebGL2 relighting, click-to-refocus DSLR bokeh, Z-depth occluded typography, VP9 WebM parallax video & watertight binary STL 3D relief/lithophane export.",
   "type": "module",
   "license": "Apache-2.0",

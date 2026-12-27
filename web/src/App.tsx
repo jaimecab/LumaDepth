@@ -27,6 +27,7 @@ import {
 } from './engine/webglStage';
 import {
   applyMotionFrame,
+  detectMp4Mime,
   detectWebmMime,
   exportParallaxWebm,
   type MotionPreset,
@@ -148,9 +149,9 @@ export default function App() {
   const [camX, setCamX] = useState<number>(0.18);
   const [camY, setCamY] = useState<number>(-0.08);
   const [camZoom, setCamZoom] = useState<number>(urlInit.product ? 1.0 : 1.04);
-  const [parallaxStrength, setParallaxStrength] = useState<number>(0.032);
+  const [parallaxStrength, setParallaxStrength] = useState<number>(urlInit.product ? 0.036 : 0.032);
   const [focusZ, setFocusZ] = useState<number>(initialScene.defaultFocusZ);
-  const [aperture, setAperture] = useState<number>(0.55);
+  const [aperture, setAperture] = useState<number>(urlInit.product ? 0.45 : 0.55);
 
   const [lightX, setLightX] = useState<number>(initialScene.defaultLight.x);
   const [lightY, setLightY] = useState<number>(initialScene.defaultLight.y);
@@ -159,7 +160,7 @@ export default function App() {
   const [lightIntensity, setLightIntensity] = useState<number>(0.85);
   const [ambient, setAmbient] = useState<number>(0.62);
   const [specular, setSpecular] = useState<number>(0.45);
-  const [rimIntensity, setRimIntensity] = useState<number>(0.7);
+  const [rimIntensity, setRimIntensity] = useState<number>(urlInit.product ? 0.45 : 0.7);
   const [normalStrength, setNormalStrength] = useState<number>(2.8);
 
   const [mistDensity, setMistDensity] = useState<number>(urlInit.product ? 0.08 : 0.22);
@@ -200,6 +201,7 @@ export default function App() {
   );
 
   const webmMime = useMemo(() => detectWebmMime(), []);
+  const mp4Mime = useMemo(() => detectMp4Mime(), []);
   const canvasSize = useMemo(
     () => computeExportSize(imgSize.width, imgSize.height, aspectMode),
     [imgSize.width, imgSize.height, aspectMode]
@@ -355,12 +357,18 @@ export default function App() {
     if (enable) {
       setMotionPreset('product-sweep');
       setCamZoom(1.0);
+      setParallaxStrength(0.036);
+      setAperture(0.45);
+      setRimIntensity(0.45);
       setMistDensity(0.06);
       setTextEnabled(false);
-      setStatusMsg('Product-Safe ON — label area locked sharp with zero warp during studio light sweep');
+      setStatusMsg('Product-Safe ON — label stays locked & crisp while background shifts with AI depth');
     } else {
       setMotionPreset('orbit');
       setCamZoom(1.04);
+      setParallaxStrength(0.032);
+      setAperture(0.55);
+      setRimIntensity(0.7);
       setTextEnabled(true);
       setStatusMsg('3D Studio ON — full parallax warp, bokeh & Z-depth typography enabled');
     }
@@ -608,24 +616,27 @@ export default function App() {
     }, 'image/png');
   };
 
-  const handleExportWebm = async () => {
-    if (!canvasRef.current || !stageRef.current || !webmMime || isRecording) return;
+  const handleExportVideo = async (mimeOverride?: string) => {
+    const targetMime = mimeOverride || webmMime;
+    if (!canvasRef.current || !stageRef.current || !targetMime || isRecording) return;
     setIsPlaying(false);
     setIsRecording(true);
     const secs = (exportDurationMs / 1000).toFixed(1);
-    setStatusMsg(`Recording ${secs}s ${motionPreset} clip (${canvasSize.width}×${canvasSize.height}, ${webmMime})...`);
+    const isMp4 = targetMime.startsWith('video/mp4');
+    setStatusMsg(`Recording ${secs}s ${motionPreset} clip (${canvasSize.width}×${canvasSize.height}, ${targetMime})...`);
     try {
       const res = await exportParallaxWebm(
         canvasRef.current,
         stageRef.current,
         currentParams,
         motionPreset,
-        exportDurationMs
+        exportDurationMs,
+        targetMime
       );
-      downloadBlob(res.blob, `lumadepth-${activeSceneId}-${productSafe ? 'safe' : 'studio'}-${aspectMode}.webm`);
-      setStatusMsg(`Exported WebM: ${Math.round(res.size / 1024)} KB (EBML ${res.hdr})`);
+      downloadBlob(res.blob, `lumadepth-${activeSceneId}-${productSafe ? 'safe' : 'studio'}-${aspectMode}.${res.ext}`);
+      setStatusMsg(`Exported ${isMp4 ? 'MP4' : 'WebM'}: ${Math.round(res.size / 1024)} KB (HDR ${res.hdr})`);
     } catch (err) {
-      setStatusMsg(`WebM export failed: ${err instanceof Error ? err.message : String(err)}`);
+      setStatusMsg(`Video export failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setIsRecording(false);
     }
@@ -1105,11 +1116,21 @@ export default function App() {
                   <button
                     type="button"
                     disabled={!webmMime || isRecording}
-                    onClick={() => void handleExportWebm()}
+                    onClick={() => void handleExportVideo(webmMime || undefined)}
                     className="w-full rounded bg-amber-400 py-2 font-bold text-zinc-950 hover:bg-amber-300 disabled:opacity-40"
                   >
-                    {isRecording ? 'Recording WebM...' : webmMime ? 'Export .WebM Video' : 'WebM Unavailable'}
+                    {isRecording ? 'Recording Video...' : webmMime ? 'Export .WebM Video' : 'WebM Unavailable'}
                   </button>
+                  {mp4Mime && (
+                    <button
+                      type="button"
+                      disabled={isRecording}
+                      onClick={() => void handleExportVideo(mp4Mime)}
+                      className="w-full rounded border border-amber-400/60 bg-amber-500/15 py-2 font-bold text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+                    >
+                      {isRecording ? 'Recording MP4...' : 'Export Native .MP4'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={isRecording}
@@ -1119,7 +1140,9 @@ export default function App() {
                     <Camera className="h-3.5 w-3.5 text-sky-400" /> Export PNG ({canvasSize.width}×{canvasSize.height})
                   </button>
                   <div className="font-mono text-[10px] text-zinc-400">
-                    Native export is WebM (no in-app MP4). iOS/Safari falls back to PNG & STL.
+                    {mp4Mime
+                      ? 'Browser supports native MP4 + WebM export.'
+                      : 'Native export is WebM (convert via ffmpeg for MP4). iOS/Safari falls back to PNG & STL.'}
                   </div>
                 </div>
 

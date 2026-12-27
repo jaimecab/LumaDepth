@@ -171,18 +171,36 @@ void main() {
 
   // Compute Label Guard mask in unwarped image coordinates
   float pMask = computeProtectMask(centered);
-  // In Product-Safe mode: strictly damp parallax (zero warp inside label, gentle cap outside
-  // to avoid disocclusion tearing or inventing hidden background pixels)
-  float safeParallax = uProductSafe > 0.5
-    ? min(uParallax, 0.008) * (1.0 - pMask)
-    : uParallax;
+  // Foreground depth anchor at the center of the protected label box
+  vec2 labelCenter = clamp((uProtectRect.xy + uProtectRect.zw) * 0.5, 0.002, 0.998);
+  float labelDepth = sampleDepth(labelCenter);
 
-  // Iterative 2-step disparity parallax warp anchored around focusZ
+  // Iterative 2-step disparity parallax warp:
+  // - 3D Studio mode: full disparity warp around uFocusZ.
+  // - Product-Safe mode: true AI depth-separated parallax anchored at labelDepth!
+  //   The protected label (pMask = 1) and foreground subject plane (d >= labelDepth - 0.06)
+  //   stay pixel-locked (0 warp, razor-sharp ink), while the deeper background (d < labelDepth)
+  //   shifts with parallax & bokeh — physically impossible in flat 2D!
   float d0 = sampleDepth(centered);
-  vec2 uv = centered - uCam * (d0 - uFocusZ) * safeParallax;
+  float bgFactor0 = smoothstep(0.06, 0.28, max(0.0, labelDepth - d0));
+  float safeParallax0 = uProductSafe > 0.5
+    ? uParallax * 0.85 * bgFactor0 * (1.0 - pMask)
+    : uParallax;
+  float anchorZ = uProductSafe > 0.5 ? labelDepth : uFocusZ;
+
+  vec2 uv = centered - uCam * (d0 - anchorZ) * safeParallax0;
   float d1 = sampleDepth(uv);
-  uv = centered - uCam * (d1 - uFocusZ) * safeParallax;
+  float bgFactor1 = smoothstep(0.06, 0.28, max(0.0, labelDepth - d1));
+  float safeParallax1 = uProductSafe > 0.5
+    ? uParallax * 0.85 * bgFactor1 * (1.0 - pMask)
+    : uParallax;
+  uv = centered - uCam * (d1 - anchorZ) * safeParallax1;
   uv = clamp(uv, 0.002, 0.998);
+
+  // Strictly lock inside label mask to unwarped 1:1 coordinate (zero resampling drift)
+  if (pMask > 0.999) {
+    uv = centered;
+  }
 
   float depth = sampleDepth(uv);
   vec3 normal = computeNormal(uv, px);
@@ -206,7 +224,10 @@ void main() {
   }
 
   // Edge-aware golden-angle Poisson disc bokeh (locked sharp inside Label Guard mask)
-  float coc = abs(depth - uFocusZ) * uAperture * (1.0 - pMask);
+  float cocBase = uProductSafe > 0.5
+    ? max(0.0, labelDepth - depth - 0.05) * uAperture * 0.90
+    : abs(depth - uFocusZ) * uAperture;
+  float coc = cocBase * (1.0 - pMask);
   vec3 col = baseCol;
   if (coc > 0.004) {
     float radius = coc * minDim * 0.036;
@@ -228,13 +249,13 @@ void main() {
   }
 
   // Atmospheric depth mist (attenuated on protected label so print contrast remains crisp)
-  float mistFactor = uMistDensity * (1.0 - pMask * 0.85);
+  float mistFactor = uMistDensity * (1.0 - pMask * 0.92);
   float fogAmt = clamp((1.0 - depth) * (1.0 - depth) * mistFactor * 0.85, 0.0, 0.9);
   col = mix(col, uMistColor, fogAmt);
 
   // Continuous Z-depth occluded typography layer (skipped over protected product labels in Product-Safe mode)
   if (uTextEnabled > 0.5 && uProductSafe < 0.5) {
-    vec2 tUv = centered - uCam * (uTextZ - uFocusZ) * safeParallax * 0.9;
+    vec2 tUv = centered - uCam * (uTextZ - uFocusZ) * uParallax * 0.9;
     if (tUv.x >= 0.0 && tUv.x <= 1.0 && tUv.y >= 0.0 && tUv.y <= 1.0) {
       vec4 txt = texture(uText, tUv);
       float occ = smoothstep(uTextZ - 0.04, uTextZ + 0.04, depth);
@@ -257,16 +278,29 @@ void main() {
   float diff = max(dot(normal, L), 0.0);
   float spec = pow(max(dot(normal, H), 1e-4), 28.0) * uSpecular;
   float fresnel = pow(max(1.0 - max(dot(normal, V), 0.0), 1e-4), 2.5);
-  float rim = fresnel * uRimIntensity * smoothstep(0.2, 0.85, depth);
 
-  // Inside protected label region, keep lighting sweep gentler & specular soft so small ink stays razor readable
-  float labelLightScale = mix(1.0, 0.42, pMask);
-  float labelSpecScale = mix(1.0, 0.22, pMask);
-  float labelAmbient = mix(uAmbient, max(uAmbient, 0.86), pMask);
+  // Suppress rim backlight on bright/pure-white studio backdrops & avoid blue halo cast
+  vec3 lumaW = vec3(0.299, 0.587, 0.114);
+  vec2 rp = px * 6.0;
+  float lC = dot(texture(uColor, uv).rgb, lumaW);
+  float lL = dot(texture(uColor, clamp(uv - vec2(rp.x, 0.0), 0.002, 0.998)).rgb, lumaW);
+  float lR = dot(texture(uColor, clamp(uv + vec2(rp.x, 0.0), 0.002, 0.998)).rgb, lumaW);
+  float lU = dot(texture(uColor, clamp(uv - vec2(0.0, rp.y), 0.002, 0.998)).rgb, lumaW);
+  float lD = dot(texture(uColor, clamp(uv + vec2(0.0, rp.y), 0.002, 0.998)).rgb, lumaW);
+  float localMaxLuma = max(lC, max(max(lL, lR), max(lU, lD)));
+  float brightBgSuppress = 1.0 - smoothstep(0.64, 0.84, localMaxLuma);
 
-  vec3 lit = col * (labelAmbient + diff * uLightColor * uLightIntensity * atten * 0.95 * labelLightScale)
-           + uLightColor * spec * uLightIntensity * atten * 0.42 * labelSpecScale
-           + vec3(0.32, 0.72, 1.0) * rim * 0.5 * mix(1.0, 0.2, pMask);
+  vec3 rimTint = uProductSafe > 0.5 ? vec3(1.0) : mix(vec3(1.0), uLightColor, 0.40);
+  float rim = fresnel * uRimIntensity * smoothstep(0.42, 0.75, depth) * brightBgSuppress * (1.0 - pMask);
+
+  vec3 sceneLit = col * (uAmbient + diff * uLightColor * uLightIntensity * atten * 0.95)
+                + uLightColor * spec * uLightIntensity * atten * 0.42
+                + rimTint * rim * 0.45;
+
+  // Inside protected label region, keep exact neutral ink exposure & subtle micro-sheen only
+  vec3 labelLit = baseCol * (1.0 + (diff * atten - 0.35) * uLightIntensity * 0.08)
+                + uLightColor * spec * uLightIntensity * atten * 0.04;
+  vec3 lit = mix(sceneLit, clamp(labelLit, 0.0, 1.0), pMask);
 
   // Split divider line
   if (uViewMode == 3 && abs(imgUv.x - uSplitX) < px.x * 2.0) {
@@ -296,7 +330,9 @@ void main() {
     }
   }
 
-  lit *= mix(0.90, 1.0, vig);
+  // Zero vignette darkening on protected product labels
+  float finalVig = mix(mix(0.90, 1.0, vig), 1.0, pMask);
+  lit *= finalVig;
   fragColor = vec4(clamp(lit, 0.0, 1.0), 1.0);
 }
 `;
