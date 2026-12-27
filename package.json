@@ -1,0 +1,28 @@
+{
+  "name": "lumadepth",
+  "version": "0.1.0",
+  "description": "Zero-install browser AI 3D Depth Photo Studio: live WebGL2 relighting, click-to-refocus DSLR bokeh, Z-depth occluded typography, VP9 WebM parallax video & watertight binary STL 3D relief/lithophane export.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    "./stl": "./shared/stlKernel.mjs"
+  },
+  "scripts": {
+    "test": "node tests/stl_kernel.mjs",
+    "build:web": "npm --prefix web run build"
+  },
+  "keywords": [
+    "webgpu",
+    "depth-anything",
+    "transformers-js",
+    "webgl2",
+    "3d-photo",
+    "relighting",
+    "bokeh",
+    "stl",
+    "local-first"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

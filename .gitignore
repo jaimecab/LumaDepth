@@ -1,0 +1,10 @@
+node_modules/
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+*.log
+*.webm
+*.stl
+.DS_Store
+Thumbs.db
+_tmp_*
