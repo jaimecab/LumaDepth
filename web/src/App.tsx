@@ -9,6 +9,7 @@ import {
   ImagePlus,
   Layers,
   Play,
+  ShieldCheck,
   Sparkles,
   Square,
   Sun,
@@ -20,10 +21,12 @@ import { createShowcaseScenes, type ShowcaseScene } from './engine/sampleScenes'
 import {
   renderTypographyTexture,
   WebGLDepthStage,
+  type AspectMode,
   type RenderParams,
   type ViewMode,
 } from './engine/webglStage';
 import {
+  applyMotionFrame,
   detectWebmMime,
   exportParallaxWebm,
   type MotionPreset,
@@ -37,9 +40,7 @@ const TAB_IDS: readonly ControlTab[] = ['light', 'optics', 'type', 'export'];
 function hexToRgb01(hex: string): [number, number, number] {
   const clean = hex.replace('#', '').trim();
   const expanded = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
-  if (!/^[0-9a-fA-F]{6}$/.test(expanded)) {
-    return [1, 1, 1];
-  }
+  if (!/^[0-9a-fA-F]{6}$/.test(expanded)) return [1, 1, 1];
   const n = parseInt(expanded, 16);
   return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
 }
@@ -55,7 +56,12 @@ function downloadBlob(blob: Blob, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
-/** Mirror the shader's zoom + 2-step iterative parallax UV mapping for accurate click-to-refocus. */
+function computeExportSize(imgW: number, imgH: number, aspectMode: AspectMode): { width: number; height: number } {
+  if (aspectMode === 'vertical') return { width: 720, height: 1280 };
+  if (aspectMode === 'square') return { width: 960, height: 960 };
+  return { width: imgW, height: imgH };
+}
+
 function sampleDepthAtScreenUv(
   depthRgba: Uint8ClampedArray,
   width: number,
@@ -99,17 +105,41 @@ export default function App() {
   const currentParamsRef = useRef<RenderParams | null>(null);
 
   const scenes = useMemo(() => createShowcaseScenes(), []);
-  const [activeSceneId, setActiveSceneId] = useState<string>(scenes[0].id);
-  const [colorCanvas, setColorCanvas] = useState<HTMLCanvasElement>(scenes[0].colorCanvas);
-  const [depthCanvas, setDepthCanvas] = useState<HTMLCanvasElement>(scenes[0].depthCanvas);
-  const [depthRgba, setDepthRgba] = useState<Uint8ClampedArray>(scenes[0].depthRgba);
+  const urlInit = useMemo(() => {
+    if (typeof window === 'undefined') return { scene: null as string | null, product: false };
+    const sp = new URLSearchParams(window.location.search);
+    return {
+      scene: sp.get('scene'),
+      product: sp.get('mode') === 'product',
+    };
+  }, []);
+  const initialScene = useMemo(
+    () => scenes.find((s) => s.id === urlInit.scene) || scenes[0],
+    [scenes, urlInit.scene]
+  );
+
+  const [activeSceneId, setActiveSceneId] = useState<string>(initialScene.id);
+  const [colorCanvas, setColorCanvas] = useState<HTMLCanvasElement>(initialScene.colorCanvas);
+  const [depthCanvas, setDepthCanvas] = useState<HTMLCanvasElement>(initialScene.depthCanvas);
+  const [depthRgba, setDepthRgba] = useState<Uint8ClampedArray>(initialScene.depthRgba);
   const [imgSize, setImgSize] = useState<{ width: number; height: number }>({
-    width: scenes[0].width,
-    height: scenes[0].height,
+    width: initialScene.width,
+    height: initialScene.height,
   });
   const [renderVersion, setRenderVersion] = useState<number>(0);
   const [dragOver, setDragOver] = useState<boolean>(false);
   const [glWarning, setGlWarning] = useState<string | null>(null);
+
+  // Version A (3D Studio) vs Version B (Product-Safe / Label Guard)
+  const [productSafe, setProductSafe] = useState<boolean>(urlInit.product);
+  const [protectX0, setProtectX0] = useState<number>(0.18);
+  const [protectY0, setProtectY0] = useState<number>(0.42);
+  const [protectX1, setProtectX1] = useState<number>(0.82);
+  const [protectY1, setProtectY1] = useState<number>(0.82);
+  const [protectFeather, setProtectFeather] = useState<number>(0.04);
+  const [showProtectOverlay, setShowProtectOverlay] = useState<boolean>(true);
+  const [aspectMode, setAspectMode] = useState<AspectMode>('original');
+  const [exportDurationMs, setExportDurationMs] = useState<number>(6000);
 
   // UI & studio parameters
   const [tab, setTab] = useState<ControlTab>('light');
@@ -117,41 +147,40 @@ export default function App() {
   const [splitX, setSplitX] = useState<number>(0.5);
   const [camX, setCamX] = useState<number>(0.18);
   const [camY, setCamY] = useState<number>(-0.08);
-  const [camZoom, setCamZoom] = useState<number>(1.04);
+  const [camZoom, setCamZoom] = useState<number>(urlInit.product ? 1.0 : 1.04);
   const [parallaxStrength, setParallaxStrength] = useState<number>(0.032);
-  const [focusZ, setFocusZ] = useState<number>(scenes[0].defaultFocusZ);
+  const [focusZ, setFocusZ] = useState<number>(initialScene.defaultFocusZ);
   const [aperture, setAperture] = useState<number>(0.55);
 
-  const [lightX, setLightX] = useState<number>(scenes[0].defaultLight.x);
-  const [lightY, setLightY] = useState<number>(scenes[0].defaultLight.y);
+  const [lightX, setLightX] = useState<number>(initialScene.defaultLight.x);
+  const [lightY, setLightY] = useState<number>(initialScene.defaultLight.y);
   const [lightZ, setLightZ] = useState<number>(0.68);
-  const [lightColorHex, setLightColorHex] = useState<string>(scenes[0].defaultLight.color);
+  const [lightColorHex, setLightColorHex] = useState<string>(initialScene.defaultLight.color);
   const [lightIntensity, setLightIntensity] = useState<number>(0.85);
   const [ambient, setAmbient] = useState<number>(0.62);
   const [specular, setSpecular] = useState<number>(0.45);
   const [rimIntensity, setRimIntensity] = useState<number>(0.7);
   const [normalStrength, setNormalStrength] = useState<number>(2.8);
 
-  const [mistDensity, setMistDensity] = useState<number>(0.22);
+  const [mistDensity, setMistDensity] = useState<number>(urlInit.product ? 0.08 : 0.22);
   const [mistColorHex, setMistColorHex] = useState<string>('#1e293b');
 
-  const [textEnabled, setTextEnabled] = useState<boolean>(true);
-  const [textValue, setTextValue] = useState<string>(scenes[0].defaultText);
-  const [textZ, setTextZ] = useState<number>(scenes[0].defaultTextZ);
+  const [textEnabled, setTextEnabled] = useState<boolean>(!urlInit.product);
+  const [textValue, setTextValue] = useState<string>(initialScene.defaultText);
+  const [textZ, setTextZ] = useState<number>(initialScene.defaultTextZ);
   const [textSize, setTextSize] = useState<number>(28);
   const [textY, setTextY] = useState<number>(42);
   const [textColor, setTextColor] = useState<string>('#fff7ed');
   const [textOpacity, setTextOpacity] = useState<number>(0.94);
 
   // Exports
-  const [motionPreset, setMotionPreset] = useState<MotionPreset>('orbit');
+  const [motionPreset, setMotionPreset] = useState<MotionPreset>(urlInit.product ? 'product-sweep' : 'orbit');
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [isRecording, setIsRecording] = useState<boolean>(false);
   const [stlWidthMm, setStlWidthMm] = useState<number>(120);
   const [stlReliefMm, setStlReliefMm] = useState<number>(6.0);
   const [stlInvert, setStlInvert] = useState<boolean>(false);
 
-  // Interactive reticle & dragging
   const [draggingLight, setDraggingLight] = useState<boolean>(false);
   const [reticle, setReticle] = useState<{ show: boolean; x: number; y: number }>({
     show: false,
@@ -159,19 +188,24 @@ export default function App() {
     y: 0.5,
   });
 
-  // AI worker status
   const [aiStatus, setAiStatus] = useState<string>(
-    'Built-in depth map loaded · Drop a photo for AI depth (fetches model from Hugging Face)'
+    'Demo depth map (instant) · Open your photo for on-device AI depth'
   );
   const [aiProgress, setAiProgress] = useState<number | null>(null);
   const [aiBusy, setAiBusy] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string>(
-    'Click photo to refocus · Drag glowing amber orb to move 3D light'
+    urlInit.product
+      ? 'Product-Safe active — label stays locked & crisp while studio light sweeps'
+      : 'Drag glowing amber orb to move light · Try Product-Safe for packaging labels'
   );
 
   const webmMime = useMemo(() => detectWebmMime(), []);
+  const canvasSize = useMemo(
+    () => computeExportSize(imgSize.width, imgSize.height, aspectMode),
+    [imgSize.width, imgSize.height, aspectMode]
+  );
 
-  // Build WebGL2 stage once + listen for context loss/restoration
+  // Build WebGL2 stage once
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -201,16 +235,15 @@ export default function App() {
     };
   }, []);
 
-  // Sync color, depth & typography textures and trigger immediate re-render (fixes stale-frame bug)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (canvas) {
-      canvas.width = imgSize.width;
-      canvas.height = imgSize.height;
+      canvas.width = canvasSize.width;
+      canvas.height = canvasSize.height;
     }
     stageRef.current?.setColorSource(colorCanvas);
     setRenderVersion((v) => v + 1);
-  }, [colorCanvas, imgSize]);
+  }, [colorCanvas, canvasSize.width, canvasSize.height]);
 
   useEffect(() => {
     stageRef.current?.setDepthSource(depthCanvas);
@@ -257,25 +290,33 @@ export default function App() {
       showReticle: reticle.show,
       reticleX: reticle.x,
       reticleY: reticle.y,
+      productSafe,
+      protectRect: [
+        Math.min(protectX0, protectX1 - 0.04),
+        Math.min(protectY0, protectY1 - 0.04),
+        Math.max(protectX1, protectX0 + 0.04),
+        Math.max(protectY1, protectY0 + 0.04),
+      ],
+      protectFeather,
+      showProtectOverlay,
     }),
     [
       camX, camY, camZoom, parallaxStrength, focusZ, aperture,
       lightX, lightY, lightZ, lightColorHex, lightIntensity, ambient,
       specular, rimIntensity, normalStrength, mistDensity, mistColorHex,
       textEnabled, textZ, textOpacity, viewMode, splitX, reticle,
+      productSafe, protectX0, protectY0, protectX1, protectY1, protectFeather, showProtectOverlay,
     ]
   );
 
   currentParamsRef.current = currentParams;
 
-  // Draw frame whenever parameters OR texture sources update
   useEffect(() => {
     if (!isPlaying && !isRecording) {
       stageRef.current?.render(currentParams);
     }
   }, [currentParams, renderVersion, isPlaying, isRecording]);
 
-  // Smooth preview loop (reads currentParamsRef so slider tweaks do not reset t0)
   useEffect(() => {
     if (!isPlaying) {
       if (animRef.current) cancelAnimationFrame(animRef.current);
@@ -283,31 +324,12 @@ export default function App() {
       return;
     }
     const t0 = performance.now();
+    const loopMs = motionPreset === 'product-sweep' ? 6000 : 3200;
     const tick = () => {
       const base = currentParamsRef.current;
       if (base) {
-        const t = ((performance.now() - t0) % 3200) / 3200;
-        const ang = t * Math.PI * 2;
-        const p: RenderParams = { ...base, showReticle: false };
-        if (motionPreset === 'orbit') {
-          p.camX = Math.sin(ang) * 0.65;
-          p.camY = Math.cos(ang) * 0.35;
-          p.camZoom = 1.07;
-        } else if (motionPreset === 'dolly') {
-          p.camX = Math.sin(ang * 0.5) * 0.2;
-          p.camZoom = 1.02 + Math.sin(t * Math.PI) * 0.14;
-        } else if (motionPreset === 'breathing') {
-          p.camX = Math.sin(ang) * 0.28;
-          p.camY = Math.sin(ang * 0.5) * 0.18;
-          p.focusZ = 0.25 + Math.sin(t * Math.PI) * 0.6;
-          p.camZoom = 1.05;
-        } else {
-          p.lightX = 0.15 + t * 0.7;
-          p.lightY = 0.22 + Math.sin(t * Math.PI) * 0.25;
-          p.camX = (t - 0.5) * 0.32;
-          p.camZoom = 1.04;
-        }
-        stageRef.current?.render(p);
+        const t = ((performance.now() - t0) % loopMs) / loopMs;
+        stageRef.current?.render(applyMotionFrame(base, motionPreset, t));
       }
       animRef.current = requestAnimationFrame(tick);
     };
@@ -321,37 +343,30 @@ export default function App() {
   useEffect(() => {
     if (!import.meta.env.DEV) return;
     (window as any).__lumadepth = {
-      exportWebm: async (ms = 1400) => {
-        if (!canvasRef.current || !stageRef.current) throw new Error('Stage not ready');
-        const safeMs = Math.max(100, Math.min(15_000, Number(ms) || 1400));
-        const res = await exportParallaxWebm(
-          canvasRef.current,
-          stageRef.current,
-          currentParams,
-          motionPreset,
-          safeMs
-        );
-        return { size: res.size, hdr: res.hdr, mime: res.mime };
-      },
-      buildStlInfo: () => {
-        const ds = downsampleDepthToGrid(depthRgba, imgSize.width, imgSize.height, 140);
-        const stl = generateWatertightReliefStl(ds.grid, ds.width, ds.height, {
-          widthMm: stlWidthMm,
-          baseMm: stlInvert ? 0.8 : 1.6,
-          reliefMm: stlReliefMm,
-          invert: stlInvert,
-        });
-        return { byteLength: stl.byteLength, triCount: stl.triCount, dimensionsMm: stl.dimensionsMm };
-      },
       isWebGL2: () => Boolean(stageRef.current?.isWebGL2),
     };
     return () => {
       delete (window as any).__lumadepth;
     };
-  }, [currentParams, depthRgba, imgSize, motionPreset, stlInvert, stlReliefMm, stlWidthMm]);
+  }, []);
+
+  const toggleProductSafe = (enable: boolean) => {
+    setProductSafe(enable);
+    if (enable) {
+      setMotionPreset('product-sweep');
+      setCamZoom(1.0);
+      setMistDensity(0.06);
+      setTextEnabled(false);
+      setStatusMsg('Product-Safe ON — label area locked sharp with zero warp during studio light sweep');
+    } else {
+      setMotionPreset('orbit');
+      setCamZoom(1.04);
+      setTextEnabled(true);
+      setStatusMsg('3D Studio ON — full parallax warp, bokeh & Z-depth typography enabled');
+    }
+  };
 
   const loadScene = useCallback((scene: ShowcaseScene) => {
-    // Invalidate any in-flight AI worker result so stale depth never overwrites this scene
     activeJobIdRef.current += 1;
     setAiBusy(false);
     setAiProgress(null);
@@ -367,8 +382,8 @@ export default function App() {
     setLightX(scene.defaultLight.x);
     setLightY(scene.defaultLight.y);
     setLightColorHex(scene.defaultLight.color);
-    setAiStatus(`Ground-truth depth loaded for "${scene.label}" (no model download needed)`);
-    setStatusMsg('Click photo to refocus · Drag glowing amber orb to move 3D light');
+    setAiStatus(`Precomputed demo depth loaded ("${scene.label}") · no model download needed`);
+    setStatusMsg('Drag glowing amber orb to move light · Click photo to refocus');
   }, []);
 
   const ensureWorker = () => {
@@ -383,7 +398,7 @@ export default function App() {
         setAiProgress(msg.progress);
         setAiStatus(`Downloading Depth Anything V2 (${msg.device.toUpperCase()}): ${msg.progress}%`);
       } else if (msg.type === 'result') {
-        if (msg.id !== activeJobIdRef.current) return; // Ignore stale result
+        if (msg.id !== activeJobIdRef.current) return;
         const dc = document.createElement('canvas');
         dc.width = msg.width;
         dc.height = msg.height;
@@ -395,12 +410,12 @@ export default function App() {
         setAiBusy(false);
         setAiProgress(null);
         setAiStatus(`AI depth map ready (${msg.device.toUpperCase()} · photo stayed local)`);
-        setStatusMsg('AI depth applied — click to refocus, drag light orb, or export STL / WebM');
+        setStatusMsg('AI depth ready — switch Product-Safe or 3D Studio, drag light orb, or export');
       } else if (msg.type === 'error') {
         if (typeof msg.id === 'number' && msg.id !== activeJobIdRef.current) return;
         setAiBusy(false);
         setAiProgress(null);
-        setAiStatus(`AI fallback: ${msg.message} (you can also load a grayscale depth map PNG)`);
+        setAiStatus(`AI fallback: ${msg.message} (load a grayscale depth map PNG or retry)`);
       }
     };
     worker.onerror = (ev) => {
@@ -445,7 +460,6 @@ export default function App() {
       ctx.drawImage(img, 0, 0, tw, th);
       const rgba = ctx.getImageData(0, 0, tw, th).data;
 
-      // Immediate luminance preview depth while AI worker runs
       const dc = document.createElement('canvas');
       dc.width = tw;
       dc.height = th;
@@ -497,7 +511,6 @@ export default function App() {
       if (img.naturalWidth <= 0 || img.naturalHeight <= 0) {
         throw new Error('Depth map has zero dimensions');
       }
-      // Invalidate any pending AI worker job so it won't overwrite custom depth
       activeJobIdRef.current += 1;
       setAiBusy(false);
       setAiProgress(null);
@@ -531,7 +544,7 @@ export default function App() {
       camX,
       camY,
       camZoom,
-      parallaxStrength,
+      productSafe ? Math.min(parallaxStrength, 0.008) : parallaxStrength,
       focusZ
     );
     setFocusZ(Number(sampledZ.toFixed(2)));
@@ -540,7 +553,7 @@ export default function App() {
     reticleTimerRef.current = window.setTimeout(() => {
       setReticle((r) => ({ ...r, show: false }));
     }, 1100);
-    setStatusMsg(`Refocused focal plane to depth Z = ${sampledZ.toFixed(2)} (click anywhere to shift bokeh)`);
+    setStatusMsg(`Refocused focal plane to depth Z = ${sampledZ.toFixed(2)}`);
   };
 
   const handleStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -584,14 +597,14 @@ export default function App() {
   const handleExportPng = () => {
     const c = canvasRef.current;
     if (!c) return;
-    stageRef.current?.render({ ...currentParams, showReticle: false });
+    stageRef.current?.render({ ...currentParams, showReticle: false, showProtectOverlay: false });
     c.toBlob((blob) => {
       if (!blob) {
         setStatusMsg('PNG export failed (browser returned an empty image).');
         return;
       }
-      downloadBlob(blob, `lumadepth-${activeSceneId}.png`);
-      setStatusMsg(`Exported crisp ${imgSize.width}×${imgSize.height} PNG`);
+      downloadBlob(blob, `lumadepth-${activeSceneId}-${aspectMode}.png`);
+      setStatusMsg(`Exported crisp ${canvasSize.width}×${canvasSize.height} PNG`);
     }, 'image/png');
   };
 
@@ -599,17 +612,18 @@ export default function App() {
     if (!canvasRef.current || !stageRef.current || !webmMime || isRecording) return;
     setIsPlaying(false);
     setIsRecording(true);
-    setStatusMsg(`Recording 2.4s 3D ${motionPreset} parallax clip (${webmMime})...`);
+    const secs = (exportDurationMs / 1000).toFixed(1);
+    setStatusMsg(`Recording ${secs}s ${motionPreset} clip (${canvasSize.width}×${canvasSize.height}, ${webmMime})...`);
     try {
       const res = await exportParallaxWebm(
         canvasRef.current,
         stageRef.current,
         currentParams,
         motionPreset,
-        2400
+        exportDurationMs
       );
-      downloadBlob(res.blob, `lumadepth-${activeSceneId}-${motionPreset}.webm`);
-      setStatusMsg(`Exported real WebM: ${Math.round(res.size / 1024)} KB (EBML ${res.hdr})`);
+      downloadBlob(res.blob, `lumadepth-${activeSceneId}-${productSafe ? 'safe' : 'studio'}-${aspectMode}.webm`);
+      setStatusMsg(`Exported WebM: ${Math.round(res.size / 1024)} KB (EBML ${res.hdr})`);
     } catch (err) {
       setStatusMsg(`WebM export failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -632,7 +646,7 @@ export default function App() {
         `lumadepth-${activeSceneId}${stlInvert ? '-lithophane' : '-relief'}.stl`
       );
       setStatusMsg(
-        `Exported watertight binary STL: ${stl.triCount.toLocaleString()} tris · ${Math.round(stl.byteLength / 1024)} KB (${stl.dimensionsMm.width}×${stl.dimensionsMm.height}×${stl.dimensionsMm.maxDepth} mm)`
+        `Exported watertight STL: ${stl.triCount.toLocaleString()} tris · ${Math.round(stl.byteLength / 1024)} KB (${stl.dimensionsMm.width}×${stl.dimensionsMm.height}×${stl.dimensionsMm.maxDepth} mm)`
       );
     } catch (err) {
       setStatusMsg(`STL export failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -670,21 +684,16 @@ export default function App() {
         void handlePhotoFile(e.dataTransfer.files[0]);
       }}
     >
-      {/* Cinema Darkroom Header */}
+      {/* Clean 8-second Hero Header */}
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 bg-[#101014] px-3 py-2 sm:gap-3 sm:px-5 sm:py-2.5">
         <div className="flex items-center gap-2.5 sm:gap-3">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-gradient-to-br from-amber-400 to-orange-600 text-zinc-950 shadow-lg shadow-amber-500/20">
             <Sun className="h-4 w-4 stroke-[2.5]" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-sm font-bold tracking-tight text-white">LumaDepth</h1>
-              <span className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                v0.1.0 · WebGPU
-              </span>
-            </div>
+            <h1 className="text-sm font-bold tracking-tight text-white">LumaDepth</h1>
             <p className="hidden text-[11px] text-zinc-400 sm:block">
-              AI 3D Depth Studio · Relighting · Bokeh · Z-Depth Type · WebM · Watertight STL
+              Relight photos locally — protect product labels or explore 3D depth
             </p>
           </div>
         </div>
@@ -711,13 +720,13 @@ export default function App() {
             onClick={() => photoInputRef.current?.click()}
             className="flex items-center gap-1.5 rounded bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-zinc-950 hover:bg-amber-300 disabled:opacity-40 sm:px-3"
           >
-            <ImagePlus className="h-3.5 w-3.5" /> Open Photo
+            <ImagePlus className="h-3.5 w-3.5" /> Use Your Photo
           </button>
           <input
             ref={photoInputRef}
             type="file"
             accept="image/*"
-            aria-label="Open photo for AI 3D depth estimation"
+            aria-label="Open photo for local AI depth estimation"
             hidden
             onChange={(e) => {
               const f = e.target.files?.[0];
@@ -750,30 +759,55 @@ export default function App() {
       )}
 
       {/* Main Studio Grid */}
-      <div className="grid flex-1 grid-cols-1 lg:grid-cols-[1fr_336px]">
-        {/* Interactive WebGL2 Darkroom Stage */}
+      <div className="grid flex-1 grid-cols-1 lg:grid-cols-[1fr_340px]">
         <main className="flex flex-col items-center justify-center gap-2.5 p-3 sm:gap-3 sm:p-5">
-          {/* View Mode Bar */}
+          {/* Primary Mode & View Bar */}
           <div className="flex w-full max-w-[920px] flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]" role="group" aria-label="Viewport mode">
-              {([
-                ['studio', 'Studio', Eye],
-                ['split', 'Split', Layers],
-                ['depth', 'Depth', Focus],
-                ['normals', 'Normals', Box],
-              ] as const).map(([m, label, Icon]) => (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* A vs B Mode Toggle */}
+              <div className="flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]" role="group" aria-label="Animation mode">
                 <button
-                  key={m}
                   type="button"
-                  aria-pressed={viewMode === m}
-                  onClick={() => setViewMode(m)}
-                  className={`flex items-center gap-1 rounded px-2.5 py-1 font-medium transition ${
-                    viewMode === m ? 'bg-amber-500/20 text-amber-200' : 'text-zinc-400 hover:text-zinc-200'
+                  aria-pressed={!productSafe}
+                  onClick={() => toggleProductSafe(false)}
+                  className={`rounded px-2.5 py-1 font-medium transition ${
+                    !productSafe ? 'bg-amber-500/20 text-amber-200' : 'text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
-                  <Icon className="h-3 w-3" /> {label}
+                  3D Studio
                 </button>
-              ))}
+                <button
+                  type="button"
+                  aria-pressed={productSafe}
+                  onClick={() => toggleProductSafe(true)}
+                  className={`flex items-center gap-1 rounded px-2.5 py-1 font-medium transition ${
+                    productSafe ? 'bg-emerald-500/20 text-emerald-200' : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <ShieldCheck className="h-3 w-3" /> Product-Safe
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]" role="group" aria-label="Viewport mode">
+                {([
+                  ['studio', 'Studio', Eye],
+                  ['split', 'Split', Layers],
+                  ['depth', 'Depth', Focus],
+                  ['normals', 'Normals', Box],
+                ] as const).map(([m, label, Icon]) => (
+                  <button
+                    key={m}
+                    type="button"
+                    aria-pressed={viewMode === m}
+                    onClick={() => setViewMode(m)}
+                    className={`flex items-center gap-1 rounded px-2 py-1 font-medium transition ${
+                      viewMode === m ? 'bg-amber-500/20 text-amber-200' : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <Icon className="h-3 w-3" /> {label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="flex items-center gap-2 font-mono text-[11px] text-zinc-400">
@@ -788,7 +822,7 @@ export default function App() {
                     step={0.01}
                     value={splitX}
                     onChange={(e) => setSplitX(Number(e.target.value))}
-                    className="w-24"
+                    className="w-20"
                   />
                 </label>
               )}
@@ -800,7 +834,7 @@ export default function App() {
                 className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-semibold text-zinc-200 hover:border-amber-400/60 disabled:opacity-40"
               >
                 {isPlaying ? <Square className="h-3 w-3 text-amber-400" /> : <Play className="h-3 w-3 text-amber-400" />}
-                {isPlaying ? 'Stop' : 'Play 3D'}
+                {isPlaying ? 'Stop' : 'Preview'}
               </button>
             </div>
           </div>
@@ -809,24 +843,25 @@ export default function App() {
           <div
             ref={stageBoxRef}
             tabIndex={0}
-            aria-label="Interactive 3D depth viewport. Click or press arrow keys to move the focal plane."
+            aria-label="Interactive depth viewport. Click or press arrow keys to move the focal plane."
             onClick={handleStageClick}
             onKeyDown={handleStageKeyDown}
             onPointerMove={handlePointerMove}
-            className="relative w-full max-w-[920px] touch-none cursor-crosshair select-none overflow-hidden rounded-xl border border-zinc-800 bg-black shadow-2xl shadow-black/80 focus:outline-none focus:ring-2 focus:ring-amber-400/60"
+            className={`relative w-full touch-none cursor-crosshair select-none overflow-hidden rounded-xl border border-zinc-800 bg-black shadow-2xl shadow-black/80 focus:outline-none focus:ring-2 focus:ring-amber-400/60 ${
+              aspectMode === 'vertical' ? 'max-w-[400px]' : aspectMode === 'square' ? 'max-w-[560px]' : 'max-w-[920px]'
+            }`}
           >
             <canvas
               ref={canvasRef}
-              width={imgSize.width}
-              height={imgSize.height}
+              width={canvasSize.width}
+              height={canvasSize.height}
               className="block h-auto w-full"
             />
 
-            {/* Draggable 3D Key Light Orb Handle (44x44 touch target around glowing core) */}
             {viewMode !== 'depth' && viewMode !== 'normals' && (
               <button
                 type="button"
-                aria-label="Virtual 3D studio light position. Drag or press arrow keys to move."
+                aria-label="Virtual studio light position. Drag or press arrow keys to move."
                 onKeyDown={handleOrbKeyDown}
                 onPointerDown={(e) => {
                   e.stopPropagation();
@@ -843,7 +878,7 @@ export default function App() {
                 onClick={(e) => e.stopPropagation()}
                 style={{ left: `${lightX * 100}%`, top: `${lightY * 100}%` }}
                 className="absolute flex h-11 w-11 -translate-x-1/2 -translate-y-1/2 touch-none cursor-grab items-center justify-center rounded-full focus:outline-none focus:ring-2 focus:ring-white/80 active:cursor-grabbing"
-                title="Drag or use arrow keys to move 3D key light"
+                title="Drag or use arrow keys to move studio light"
               >
                 <span
                   aria-hidden="true"
@@ -857,7 +892,6 @@ export default function App() {
             )}
           </div>
 
-          {/* HUD Status Strip */}
           <div
             aria-live="polite"
             className="flex w-full max-w-[920px] flex-wrap items-center justify-between gap-2 font-mono text-[11px]"
@@ -882,7 +916,7 @@ export default function App() {
           >
             {([
               ['light', 'Light', Sun],
-              ['optics', 'Optics', Focus],
+              ['optics', productSafe ? 'Guard' : 'Optics', productSafe ? ShieldCheck : Focus],
               ['type', 'Z-Type', Type],
               ['export', 'Export', Download],
             ] as const).map(([id, label, Icon]) => (
@@ -913,7 +947,6 @@ export default function App() {
             aria-labelledby={`tab-${tab}`}
             className="flex-1 space-y-4 overflow-y-auto p-4 text-xs"
           >
-            {/* Tab 1: 3D Relighting */}
             {tab === 'light' && (
               <div className="space-y-3.5">
                 <div className="flex items-center justify-between">
@@ -925,7 +958,7 @@ export default function App() {
                 <Slider label="Ambient Fill" value={ambient} min={0.15} max={1.2} step={0.05} fmt={(v) => `${Math.round(v * 100)}%`} onChange={setAmbient} />
                 <Slider label="Specular Gloss" value={specular} min={0} max={1.5} step={0.05} fmt={(v) => `${Math.round(v * 100)}%`} onChange={setSpecular} />
                 <Slider label="Rim Backlight" value={rimIntensity} min={0} max={1.5} step={0.05} fmt={(v) => `${Math.round(v * 100)}%`} onChange={setRimIntensity} />
-                <Slider label="Normal Relief" value={normalStrength} min={1} max={12} step={0.5} fmt={(v) => v.toFixed(1)} onChange={setNormalStrength} />
+                <Slider label="Estimated Relief" value={normalStrength} min={1} max={12} step={0.5} fmt={(v) => v.toFixed(1)} onChange={setNormalStrength} />
                 <div className="space-y-2.5 border-t border-zinc-800 pt-3">
                   <div className="flex items-center justify-between">
                     <span className="flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-zinc-400">
@@ -938,12 +971,29 @@ export default function App() {
               </div>
             )}
 
-            {/* Tab 2: Optics & Parallax */}
             {tab === 'optics' && (
               <div className="space-y-3.5">
-                <p className="rounded border border-zinc-800 bg-zinc-950 p-2.5 text-[11px] text-zinc-400">
-                  Click anywhere on the photo (even while zoomed or panned) to move the focal plane immediately.
-                </p>
+                {productSafe && (
+                  <div className="space-y-2.5 rounded-lg border border-emerald-500/35 bg-emerald-500/5 p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="flex items-center gap-1.5 font-mono text-[11px] font-bold uppercase text-emerald-300">
+                        <ShieldCheck className="h-3.5 w-3.5" /> Label Guard Region
+                      </span>
+                      <label className="flex cursor-pointer items-center gap-1 text-[10.5px] text-zinc-300">
+                        <input type="checkbox" checked={showProtectOverlay} onChange={(e) => setShowProtectOverlay(e.target.checked)} className="accent-emerald-400" />
+                        Guide
+                      </label>
+                    </div>
+                    <p className="text-[10.5px] text-zinc-400">
+                      Inside this box: parallax warp = 0, bokeh locked sharp, softer specular. Guide hides automatically on export.
+                    </p>
+                    <Slider label="Guard Left" value={protectX0} min={0} max={0.9} step={0.01} fmt={(v) => `${Math.round(v * 100)}%`} onChange={setProtectX0} />
+                    <Slider label="Guard Right" value={protectX1} min={0.1} max={1} step={0.01} fmt={(v) => `${Math.round(v * 100)}%`} onChange={setProtectX1} />
+                    <Slider label="Guard Top" value={protectY0} min={0} max={0.9} step={0.01} fmt={(v) => `${Math.round(v * 100)}%`} onChange={setProtectY0} />
+                    <Slider label="Guard Bottom" value={protectY1} min={0.1} max={1} step={0.01} fmt={(v) => `${Math.round(v * 100)}%`} onChange={setProtectY1} />
+                    <Slider label="Edge Feather" value={protectFeather} min={0.01} max={0.12} step={0.005} fmt={(v) => `${Math.round(v * 100)}%`} onChange={setProtectFeather} />
+                  </div>
+                )}
                 <Slider label="Focal Plane (Z)" value={focusZ} min={0} max={1} step={0.01} fmt={(v) => v.toFixed(2)} onChange={setFocusZ} />
                 <Slider label="Bokeh Aperture" value={aperture} min={0} max={1} step={0.02} fmt={(v) => `f/${(8 - v * 6.8).toFixed(1)}`} onChange={setAperture} />
                 <div className="space-y-3 border-t border-zinc-800 pt-3">
@@ -963,9 +1013,13 @@ export default function App() {
               </div>
             )}
 
-            {/* Tab 3: Continuous Z-Depth Typography */}
             {tab === 'type' && (
               <div className="space-y-3.5">
+                {productSafe && (
+                  <p className="rounded border border-amber-500/35 bg-amber-500/10 p-2 text-[11px] text-amber-200">
+                    Z-Type overlay is paused in Product-Safe mode to keep product labels uncluttered. Switch to 3D Studio to enable.
+                  </p>
+                )}
                 <label className="flex cursor-pointer items-center justify-between rounded border border-zinc-800 bg-zinc-950 px-3 py-2">
                   <span className="font-medium text-zinc-200">Enable Z-Depth Text</span>
                   <input type="checkbox" checked={textEnabled} onChange={(e) => setTextEnabled(e.target.checked)} className="accent-amber-400" />
@@ -990,33 +1044,54 @@ export default function App() {
                   <span className="font-mono text-[11px] uppercase tracking-wider text-zinc-400">Text Color</span>
                   <input type="color" aria-label="Typography color" value={textColor} onChange={(e) => setTextColor(e.target.value)} className="h-6 w-10 cursor-pointer rounded border border-zinc-700 bg-transparent" />
                 </div>
-                <p className="text-[11px] text-zinc-400">
-                  Drag <b>Z-Depth Layer</b> to slide your headline physically behind foreground subjects while staying in front of the background.
-                </p>
               </div>
             )}
 
-            {/* Tab 4: Exports (PNG, WebM, Watertight STL) */}
             {tab === 'export' && (
               <div className="space-y-4">
-                <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950 p-3">
+                <div className="space-y-2.5 rounded-lg border border-zinc-800 bg-zinc-950 p-3">
                   <div className="flex items-center gap-1.5 font-mono text-[11px] font-bold uppercase text-amber-300">
-                    <Film className="h-3.5 w-3.5" /> 3D Parallax Video (.WebM)
+                    <Film className="h-3.5 w-3.5" /> Video Export (.WebM)
+                  </div>
+                  <div className="grid grid-cols-3 gap-1" role="group" aria-label="Aspect ratio">
+                    {([
+                      ['original', 'Original'],
+                      ['square', '1:1 Square'],
+                      ['vertical', '9:16 Vert'],
+                    ] as const).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        disabled={isRecording}
+                        aria-pressed={aspectMode === id}
+                        onClick={() => setAspectMode(id)}
+                        className={`rounded border px-1.5 py-1 text-[10.5px] font-medium disabled:opacity-40 ${
+                          aspectMode === id
+                            ? 'border-amber-400/70 bg-amber-500/15 text-amber-200'
+                            : 'border-zinc-800 bg-zinc-900 text-zinc-400'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
                   </div>
                   <div className="grid grid-cols-2 gap-1.5">
                     {([
-                      ['orbit', 'Orbit'],
+                      ['product-sweep', 'Light Sweep (6s)'],
+                      ['orbit', '3D Orbit'],
                       ['dolly', 'Dolly Zoom'],
                       ['breathing', 'Rack Focus'],
-                      ['light-sweep', 'Light Sweep'],
                     ] as const).map(([id, label]) => (
                       <button
                         key={id}
                         type="button"
                         disabled={isRecording}
                         aria-pressed={motionPreset === id}
-                        onClick={() => setMotionPreset(id)}
-                        className={`rounded border px-2 py-1 text-[11px] font-medium disabled:opacity-40 ${
+                        onClick={() => {
+                          setMotionPreset(id);
+                          setExportDurationMs(id === 'product-sweep' ? 6000 : 3000);
+                        }}
+                        className={`rounded border px-2 py-1 text-[10.5px] font-medium disabled:opacity-40 ${
                           motionPreset === id
                             ? 'border-amber-400/70 bg-amber-500/15 text-amber-200'
                             : 'border-zinc-800 bg-zinc-900 text-zinc-400'
@@ -1026,13 +1101,14 @@ export default function App() {
                       </button>
                     ))}
                   </div>
+                  <Slider label="Duration" value={exportDurationMs / 1000} min={2} max={10} step={0.5} fmt={(v) => `${v.toFixed(1)} s`} onChange={(v) => setExportDurationMs(Math.round(v * 1000))} />
                   <button
                     type="button"
                     disabled={!webmMime || isRecording}
                     onClick={() => void handleExportWebm()}
                     className="w-full rounded bg-amber-400 py-2 font-bold text-zinc-950 hover:bg-amber-300 disabled:opacity-40"
                   >
-                    {isRecording ? 'Recording WebM...' : webmMime ? 'Export Real .WebM' : 'WebM Unavailable'}
+                    {isRecording ? 'Recording WebM...' : webmMime ? 'Export .WebM Video' : 'WebM Unavailable'}
                   </button>
                   <button
                     type="button"
@@ -1040,8 +1116,11 @@ export default function App() {
                     onClick={handleExportPng}
                     className="flex w-full items-center justify-center gap-1.5 rounded border border-zinc-700 bg-zinc-900 py-2 font-semibold text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
                   >
-                    <Camera className="h-3.5 w-3.5 text-sky-400" /> Export Studio PNG
+                    <Camera className="h-3.5 w-3.5 text-sky-400" /> Export PNG ({canvasSize.width}×{canvasSize.height})
                   </button>
+                  <div className="font-mono text-[10px] text-zinc-400">
+                    Native export is WebM (no in-app MP4). iOS/Safari falls back to PNG & STL.
+                  </div>
                 </div>
 
                 <div className="space-y-2.5 rounded-lg border border-zinc-800 bg-zinc-950 p-3">
@@ -1062,9 +1141,6 @@ export default function App() {
                   >
                     Download Watertight .STL
                   </button>
-                  <div className="font-mono text-[10.5px] text-zinc-400">
-                    Closed 2-manifold binary STL verified by half-edge pairing & positive signed volume in Node.js tests.
-                  </div>
                 </div>
               </div>
             )}

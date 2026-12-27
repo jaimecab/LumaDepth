@@ -1,8 +1,9 @@
 # LumaDepth
 
-**Turn any flat photo into an interactive 3D studio scene — drag virtual lights across surface normals, click anywhere to refocus bokeh, slide headlines *behind* foreground subjects in continuous Z-depth, export VP9 `.WebM` 3D parallax video, or download a watertight binary `.STL` relief/lithophane. Zero install. Zero photo uploads. Zero watermarks.**
+**Relight photos locally in one browser tab — drag virtual lights across estimated surface normals, protect product labels in Product-Safe Mode so fine print stays razor-sharp, click to refocus bokeh, slide headlines *behind* foreground subjects, export `.WebM` clips, or download a watertight binary `.STL` relief/lithophane. Zero install. Zero photo uploads. Zero watermarks.**
 
-> **Live Studio:** [https://jaimecab.github.io/LumaDepth/](https://jaimecab.github.io/LumaDepth/)
+> **Live Studio:** [https://jaimecab.github.io/LumaDepth/](https://jaimecab.github.io/LumaDepth/)  
+> Deep-link examples: [`?scene=alpine`](https://jaimecab.github.io/LumaDepth/?scene=alpine) · [`?mode=product`](https://jaimecab.github.io/LumaDepth/?mode=product)
 
 ![LumaDepth 3D Relighting & Z-Depth Typography](./assets/hero-demo.png)
 
@@ -10,15 +11,20 @@
 
 ## Why LumaDepth?
 
-Open-source browser depth experiments are usually single-trick demos — one repo for parallax, another for relighting, another for STL reliefs, another requiring Python/PyTorch. **LumaDepth** unifies the creative loop into one **WebGL2 + WebGPU** darkroom:
+Browser depth demos are usually single-trick toys — one repo for parallax, another for relighting, another for STL reliefs. **LumaDepth** brings them together with two distinct modes:
 
-- **Instant Start (No Model Download Needed for Showcase Scenes)** — includes **3 built-in studio scenes** (*Alpine Horizon*, *Ceramic Still Life*, *Sculpture Studio*) with exact ground-truth depth maps so you can interact immediately once the page loads.
-- **On-Device AI Depth** — drop any `PNG`/`JPG` photo (up to 25 MB) to run **`onnx-community/depth-anything-v2-small`** via `@huggingface/transformers` on **WebGPU (`fp16`)** with automatic **WASM (`q8`)** fallback (or load your own grayscale depth map). User photos stay in browser memory and are never uploaded.
-- **Draggable 3D Key Light + Rim Relighting** — multi-radius smoothed Sobel depth-normal shading in WebGL2 with adjustable ambient, specular gloss, normal relief, light color & depth mist. Keyboard arrows move the light orb and focal plane too.
-- **Edge-Aware Click-to-Refocus Bokeh** — click anywhere on the photo (zoom/parallax compensated) to sample depth `(x, y)` and rack-focus a golden-angle Poisson disc blur with exponential depth-edge weighting.
-- **Continuous Z-Depth Typography** — render auto-fitted headlines *inside* the shader so foreground subjects occlude text naturally as you drag `Z-Depth Layer`.
-- **Real VP9/VP8 `.WebM` Parallax Video** — 4 camera motion presets (`Orbit`, `Dolly Zoom`, `Rack Focus`, `Light Sweep`) recorded client-side via `MediaRecorder` with `try/finally` track cleanup and stop timeout.
-- **Watertight Binary `.STL` Relief & Lithophane Export** — closed 2-manifold mesh with bilinearly resampled heights, sanitized ASCII headers, finite-number guards, positive signed volume, and half-edge pairing verified in Node.js (`0` open edges, `0` duplicate edges).
+- **Product-Safe Mode (Label Guard)** — protect a label or logo region (`parallax = 0`, locked sharp focus, softer specular) while sweeping directional studio lighting and subtle micro-zoom (`<= 2.4%`). Avoids warping small typography and limits disocclusion so hidden backgrounds are never hallucinated.
+- **3D Studio Mode** — full disparity parallax warp, edge-aware golden-angle Poisson bokeh (click-to-refocus), atmospheric depth mist, and continuous Z-depth occluded typography.
+- **Precomputed Showcase Scenes vs Real On-Device AI Inference** — the **3 built-in showcase scenes** (*Alpine Horizon*, *Ceramic Still Life*, *Sculpture Studio*) use precomputed depth maps so you can interact immediately without downloading a model. Dropping your own `PNG`/`JPG` photo (up to 25 MB) runs **`onnx-community/depth-anything-v2-small`** via `@huggingface/transformers` on **WebGPU (`fp16`)** with single-threaded **WASM (`q8`)** fallback on GitHub Pages (fetches ~25–50 MB of quantized weights from Hugging Face Hub once into browser cache; **zero user image bytes are uploaded**).
+- **Native `.WebM` Export & Aspect Framing** — export `Original`, `1:1 Square`, or `9:16 Vertical` clips (`Light Sweep (6s)`, `3D Orbit`, `Dolly Zoom`, `Rack Focus`) via `MediaRecorder` with `try/finally` track cleanup. *(No native in-app MP4 encoder; convert WebM to H.264 MP4 externally with ffmpeg if needed.)*
+- **Watertight Binary `.STL` Relief & Lithophane Export** — closed 2-manifold mesh with bilinear resampling, ASCII header sanitization, positive signed volume, and half-edge pairing verified in Node.js (`0` open edges, `0` duplicate edges).
+
+> **Honest scope & limitations:**
+> - **Estimated normals:** Lighting reacts to *estimated* surface normals derived from monocular depth (`Depth Anything V2 Small`), not physically scanned 3D geometry.
+> - **Difficult subjects:** Thin hair, transparent glass, mirror glare, and curved metallic reflections can still produce depth halos or uneven light sweeps.
+> - **Compatibility (measured):** Verified on Windows 11 Edge Chromium (WebGL2 + WebM VP9 export; WebGPU & WASM fallback). Most iOS/Safari versions lack WebM `MediaRecorder` support — PNG and binary `.STL` exports remain available everywhere.
+> - **Performance:** Actual inference/export speed varies sharply by device and WebGPU vs WASM fallback; no universal FPS guarantee is claimed.
+> - **GitHub Pages WASM bundling:** GitHub Pages serves `main:/docs` without COOP/COEP headers, so the worker runs single-threaded WASM (`numThreads = 1`) when `!crossOriginIsolated`. The Vite-emitted `ort-wasm-simd-threaded.jsep-*.wasm` (`21.6 MB`) stays in `docs/assets/` so Pages deployments work without external CDN mismatches (Actions template in [`docs-ci.yml.example`](./docs-ci.yml.example)).
 
 ### Demo Animation
 

@@ -1,11 +1,11 @@
 /**
- * Safe VP9/VP8 WebM 3D Spatial Parallax Video Exporter (MediaRecorder).
+ * Safe VP9/VP8 WebM 3D Spatial Parallax & Product Light Sweep Video Exporter (MediaRecorder).
  * Includes try/finally cleanup, MediaStream track guarantees, rec.onerror abort,
  * stop timeout, 0-byte blob rejection, and resting-frame restoration.
  */
 import type { RenderParams, WebGLDepthStage } from './webglStage';
 
-export type MotionPreset = 'orbit' | 'dolly' | 'breathing' | 'light-sweep';
+export type MotionPreset = 'orbit' | 'dolly' | 'breathing' | 'light-sweep' | 'product-sweep';
 
 export function detectWebmMime(): string | null {
   if (typeof window === 'undefined' || !('MediaRecorder' in window)) return null;
@@ -16,16 +16,55 @@ export function detectWebmMime(): string | null {
   );
 }
 
+/** Shared deterministic motion curve used by live preview and WebM export. */
+export function applyMotionFrame(
+  base: RenderParams,
+  preset: MotionPreset,
+  t: number // 0..1 normalized loop position
+): RenderParams {
+  const ang = t * Math.PI * 2;
+  const p: RenderParams = { ...base, showReticle: false, showProtectOverlay: false };
+  if (preset === 'orbit') {
+    p.camX = Math.sin(ang) * 0.65;
+    p.camY = Math.cos(ang) * 0.35;
+    p.camZoom = 1.07;
+  } else if (preset === 'dolly') {
+    p.camX = Math.sin(ang * 0.5) * 0.2;
+    p.camZoom = 1.02 + Math.sin(t * Math.PI) * 0.14;
+  } else if (preset === 'breathing') {
+    p.camX = Math.sin(ang) * 0.28;
+    p.camY = Math.sin(ang * 0.5) * 0.18;
+    p.focusZ = 0.25 + Math.sin(t * Math.PI) * 0.6;
+    p.camZoom = 1.05;
+  } else if (preset === 'product-sweep') {
+    // Seamless 6s loop designed for product shots: gentle studio light arc across estimated normals
+    // + ultra-subtle global zoom (<= 2.5%) with zero aggressive perspective warp.
+    const sweep = 0.5 - 0.5 * Math.cos(ang); // smooth 0 -> 1 -> 0 loop
+    p.lightX = 0.12 + sweep * 0.76;
+    p.lightY = 0.20 + Math.sin(ang) * 0.10;
+    p.lightZ = 0.62;
+    p.camX = Math.sin(ang) * 0.12;
+    p.camY = 0;
+    p.camZoom = 1.0 + sweep * 0.024;
+  } else {
+    p.lightX = 0.15 + t * 0.7;
+    p.lightY = 0.22 + Math.sin(t * Math.PI) * 0.25;
+    p.camX = (t - 0.5) * 0.32;
+    p.camZoom = 1.04;
+  }
+  return p;
+}
+
 export async function exportParallaxWebm(
   canvas: HTMLCanvasElement,
   stage: WebGLDepthStage,
   baseParams: RenderParams,
   preset: MotionPreset,
-  durationMs = 2400
+  durationMs = 6000
 ): Promise<{ blob: Blob; size: number; hdr: string; mime: string }> {
   const mime = detectWebmMime();
   if (!mime) throw new Error('WebM MediaRecorder unsupported in this browser.');
-  const safeDuration = Math.max(100, Math.min(15_000, Number.isFinite(durationMs) ? durationMs : 2400));
+  const safeDuration = Math.max(100, Math.min(15_000, Number.isFinite(durationMs) ? durationMs : 6000));
 
   let stream: MediaStream | null = null;
   let rec: MediaRecorder | null = null;
@@ -34,7 +73,7 @@ export async function exportParallaxWebm(
 
   try {
     stream = canvas.captureStream(30);
-    rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 5_000_000 });
+    rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 6_000_000 });
     const chunks: Blob[] = [];
     const done = new Promise<Blob>((resolve, reject) => {
       let settled = false;
@@ -68,7 +107,6 @@ export async function exportParallaxWebm(
         finishReject(new Error('MediaRecorder stop timed out.'));
       }, safeDuration + 5000);
     });
-    // Prevent unhandled rejection if recError fires mid-loop before `await done`
     done.catch(() => {});
 
     rec.ondataavailable = (ev) => {
@@ -81,27 +119,7 @@ export async function exportParallaxWebm(
       if (recError) throw recError;
       if (rec.state === 'inactive') break;
       const t = Math.min(1, (performance.now() - start) / safeDuration);
-      const ang = t * Math.PI * 2;
-      const p: RenderParams = { ...baseParams, showReticle: false };
-      if (preset === 'orbit') {
-        p.camX = Math.sin(ang) * 0.65;
-        p.camY = Math.cos(ang) * 0.35;
-        p.camZoom = 1.07;
-      } else if (preset === 'dolly') {
-        p.camX = Math.sin(ang * 0.5) * 0.2;
-        p.camZoom = 1.02 + Math.sin(t * Math.PI) * 0.14;
-      } else if (preset === 'breathing') {
-        p.camX = Math.sin(ang) * 0.28;
-        p.camY = Math.sin(ang * 0.5) * 0.18;
-        p.focusZ = 0.25 + Math.sin(t * Math.PI) * 0.6;
-        p.camZoom = 1.05;
-      } else {
-        p.lightX = 0.15 + t * 0.7;
-        p.lightY = 0.22 + Math.sin(t * Math.PI) * 0.25;
-        p.camX = (t - 0.5) * 0.32;
-        p.camZoom = 1.04;
-      }
-      stage.render(p);
+      stage.render(applyMotionFrame(baseParams, preset, t));
       await new Promise((r) => requestAnimationFrame(r));
     }
     if (rec.state !== 'inactive') rec.stop();
@@ -122,7 +140,6 @@ export async function exportParallaxWebm(
     if (stream) {
       stream.getTracks().forEach((t) => t.stop());
     }
-    // Always restore resting studio frame
     try {
       stage.render(baseParams);
     } catch {}

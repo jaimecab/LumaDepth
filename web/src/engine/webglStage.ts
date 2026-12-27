@@ -1,19 +1,19 @@
 /**
  * LumaDepth WebGL2 Multi-Effect Shader Pipeline
- * Combines:
- *   1. 3D Disparity Parallax Warp (camX, camY, camZ)
- *   2. Edge-Aware Golden-Angle Poisson Depth-of-Field Bokeh (click-to-refocus)
- *   3. 3D Virtual Studio Relighting (Multi-radius smoothed Sobel normals + Key + Rim + Specular)
- *   4. Atmospheric Depth Mist / Fog
- *   5. Continuous Z-Depth Occluded Editorial Typography Layer
- *   6. View modes: Studio Final | Depth Map | 3D Normals | Original Split
+ * Supports two distinct creative modes:
+ *   - Version A ("3D Studio"): full disparity parallax warp + edge-aware Poisson bokeh
+ *     + multi-radius Sobel estimated-normal relighting + mist + continuous Z-depth typography.
+ *   - Version B ("Product-Safe / Label Guard"): protects a user-defined label/logo mask
+ *     (zero warp, locked razor-sharp focus inside mask) while sweeping directional
+ *     estimated-normal studio lighting & safe micro-zoom across the scene — preventing
+ *     label warping and hallucinated disocclusion artifacts.
  *
- * Includes WebGL2 context-loss/restore recovery, clean GPU resource disposal,
- * GLSL ES 3.00 UB-safe pow(), resolution-independent bokeh & reticle sizing,
- * and reusable offscreen typography canvas with auto-fit scaling.
+ * Also supports clean contain-fit backdrop framing for Original, 9:16 Vertical, and 1:1 Square
+ * exports, WebGL2 context-loss/restore recovery, clean GPU disposal, and GLSL ES 3.00 UB-safe pow().
  */
 
 export type ViewMode = 'studio' | 'depth' | 'normals' | 'split';
+export type AspectMode = 'original' | 'vertical' | 'square';
 
 export interface RenderParams {
   camX: number; // -1..1
@@ -41,6 +41,11 @@ export interface RenderParams {
   showReticle: boolean;
   reticleX: number;
   reticleY: number;
+  // Version B — Product-Safe / Label Guard Mode
+  productSafe: boolean;
+  protectRect: [number, number, number, number]; // [x0, y0, x1, y1] in image UV 0..1
+  protectFeather: number; // 0.01..0.15
+  showProtectOverlay: boolean;
 }
 
 const VERT_SRC = `#version 300 es
@@ -63,6 +68,7 @@ uniform sampler2D uColor;
 uniform sampler2D uDepth;
 uniform sampler2D uText;
 uniform vec2 uResolution;
+uniform vec2 uImageSize;
 
 uniform vec2 uCam;
 uniform float uCamZoom;
@@ -90,8 +96,24 @@ uniform float uSplitX;
 uniform float uShowReticle;
 uniform vec2 uReticlePos;
 
+uniform float uProductSafe;
+uniform vec4 uProtectRect; // x0, y0, x1, y1
+uniform float uProtectFeather;
+uniform float uShowProtectOverlay;
+
 float sampleDepth(vec2 uv) {
   return texture(uDepth, clamp(uv, 0.002, 0.998)).r;
+}
+
+// Smooth feathered mask inside uProtectRect (1.0 = fully protected label region, 0.0 = outside)
+float computeProtectMask(vec2 uv) {
+  if (uProductSafe < 0.5) return 0.0;
+  float f = max(0.005, uProtectFeather);
+  float left   = smoothstep(uProtectRect.x - f, uProtectRect.x + f, uv.x);
+  float right  = smoothstep(uProtectRect.z + f, uProtectRect.z - f, uv.x);
+  float top    = smoothstep(uProtectRect.y - f, uProtectRect.y + f, uv.y);
+  float bottom = smoothstep(uProtectRect.w + f, uProtectRect.w - f, uv.y);
+  return clamp(left * right * top * bottom, 0.0, 1.0);
 }
 
 vec3 computeNormal(vec2 uv, vec2 px) {
@@ -124,16 +146,42 @@ vec3 depthColorRamp(float t) {
 }
 
 void main() {
-  vec2 px = 1.0 / max(uResolution, vec2(1.0));
-  float minDim = max(1.0, min(uResolution.x, uResolution.y));
-  float aspect = uResolution.x / max(1.0, uResolution.y);
-  vec2 centered = (vUv - 0.5) / max(1.0, uCamZoom) + 0.5;
+  float canvasAspect = uResolution.x / max(1.0, uResolution.y);
+  float imgAspect = uImageSize.x / max(1.0, uImageSize.y);
+  // Map screen vUv into contain-fitted image UV without stretching in 9:16 / 1:1 modes
+  vec2 fitScale = canvasAspect > imgAspect
+    ? vec2(canvasAspect / imgAspect, 1.0)
+    : vec2(1.0, imgAspect / canvasAspect);
+  vec2 imgUv = (vUv - 0.5) * fitScale + 0.5;
+
+  // Clean studio darkroom matte outside contain bounds (for 9:16 / 1:1 export frames)
+  if (imgUv.x < 0.0 || imgUv.x > 1.0 || imgUv.y < 0.0 || imgUv.y > 1.0) {
+    float bgDist = length((vUv - 0.5) * vec2(1.2, 1.1));
+    vec3 backdrop = mix(vec3(0.09, 0.09, 0.11), vec3(0.03, 0.03, 0.04), smoothstep(0.15, 0.95, bgDist));
+    // Subtle studio rim wash matching the sweeping key light color
+    float keyGlow = exp(-length(vUv - uLightPos.xy) * 2.2) * 0.14 * uLightIntensity;
+    backdrop += uLightColor * keyGlow;
+    fragColor = vec4(clamp(backdrop, 0.0, 1.0), 1.0);
+    return;
+  }
+
+  vec2 px = 1.0 / max(uImageSize, vec2(1.0));
+  float minDim = max(1.0, min(uImageSize.x, uImageSize.y));
+  vec2 centered = (imgUv - 0.5) / max(1.0, uCamZoom) + 0.5;
+
+  // Compute Label Guard mask in unwarped image coordinates
+  float pMask = computeProtectMask(centered);
+  // In Product-Safe mode: strictly damp parallax (zero warp inside label, gentle cap outside
+  // to avoid disocclusion tearing or inventing hidden background pixels)
+  float safeParallax = uProductSafe > 0.5
+    ? min(uParallax, 0.008) * (1.0 - pMask)
+    : uParallax;
 
   // Iterative 2-step disparity parallax warp anchored around focusZ
   float d0 = sampleDepth(centered);
-  vec2 uv = centered - uCam * (d0 - uFocusZ) * uParallax;
+  vec2 uv = centered - uCam * (d0 - uFocusZ) * safeParallax;
   float d1 = sampleDepth(uv);
-  uv = centered - uCam * (d1 - uFocusZ) * uParallax;
+  uv = centered - uCam * (d1 - uFocusZ) * safeParallax;
   uv = clamp(uv, 0.002, 0.998);
 
   float depth = sampleDepth(uv);
@@ -148,20 +196,20 @@ void main() {
     return;
   }
 
-  float vig = smoothstep(1.15, 0.42, length((vUv - 0.5) * vec2(1.25, 1.15)));
+  float vig = smoothstep(1.18, 0.42, length((imgUv - 0.5) * vec2(1.22, 1.12)));
   vec3 baseCol = texture(uColor, uv).rgb;
-  if (uViewMode == 3 && vUv.x < uSplitX) {
-    vec3 orig = texture(uColor, vUv).rgb * mix(0.88, 1.0, vig);
-    if (abs(vUv.x - uSplitX) < px.x * 2.0) orig = vec3(0.96, 0.62, 0.04);
+  if (uViewMode == 3 && imgUv.x < uSplitX) {
+    vec3 orig = texture(uColor, imgUv).rgb * mix(0.90, 1.0, vig);
+    if (abs(imgUv.x - uSplitX) < px.x * 2.0) orig = vec3(0.96, 0.62, 0.04);
     fragColor = vec4(orig, 1.0);
     return;
   }
 
-  // Edge-aware golden-angle Poisson disc bokeh blur scaled relative to viewport size
-  float coc = abs(depth - uFocusZ) * uAperture;
+  // Edge-aware golden-angle Poisson disc bokeh (locked sharp inside Label Guard mask)
+  float coc = abs(depth - uFocusZ) * uAperture * (1.0 - pMask);
   vec3 col = baseCol;
   if (coc > 0.004) {
-    float radius = coc * minDim * 0.038;
+    float radius = coc * minDim * 0.036;
     vec3 acc = baseCol;
     float wSum = 1.0;
     const float GOLDEN = 2.39996323;
@@ -172,7 +220,6 @@ void main() {
       vec2 ofs = vec2(cos(ang), sin(ang)) * rr * px;
       vec2 sUv = clamp(uv + ofs, 0.002, 0.998);
       float sd = sampleDepth(sUv);
-      // True edge-aware weight prevents foreground/background color bleed across silhouettes
       float w = exp(-abs(sd - depth) * 14.0);
       acc += texture(uColor, sUv).rgb * w;
       wSum += w;
@@ -180,26 +227,26 @@ void main() {
     col = acc / wSum;
   }
 
-  // Atmospheric depth mist (slides behind closer subjects)
-  float fogAmt = clamp((1.0 - depth) * (1.0 - depth) * uMistDensity * 0.85, 0.0, 0.9);
+  // Atmospheric depth mist (attenuated on protected label so print contrast remains crisp)
+  float mistFactor = uMistDensity * (1.0 - pMask * 0.85);
+  float fogAmt = clamp((1.0 - depth) * (1.0 - depth) * mistFactor * 0.85, 0.0, 0.9);
   col = mix(col, uMistColor, fogAmt);
 
-  // Continuous Z-depth occluded typography layer (bounds-checked to avoid edge smearing)
-  if (uTextEnabled > 0.5) {
-    vec2 tUv = centered - uCam * (uTextZ - uFocusZ) * uParallax * 0.9;
+  // Continuous Z-depth occluded typography layer (skipped over protected product labels in Product-Safe mode)
+  if (uTextEnabled > 0.5 && uProductSafe < 0.5) {
+    vec2 tUv = centered - uCam * (uTextZ - uFocusZ) * safeParallax * 0.9;
     if (tUv.x >= 0.0 && tUv.x <= 1.0 && tUv.y >= 0.0 && tUv.y <= 1.0) {
       vec4 txt = texture(uText, tUv);
       float occ = smoothstep(uTextZ - 0.04, uTextZ + 0.04, depth);
       float alpha = txt.a * uTextOpacity * (1.0 - occ);
-      // Safe non-premultiplied unblend against transparent black
       vec3 textRgb = txt.a > 0.001 ? txt.rgb / max(txt.a, 0.001) : vec3(0.0);
       col = mix(col, clamp(textRgb, 0.0, 1.0), alpha);
     }
   }
 
-  // 3D virtual key + rim relighting from Sobel depth normals (aspect-corrected light distance)
-  vec3 fragPos = vec3(uv.x * aspect, uv.y, depth * 0.45);
-  vec3 lightPosA = vec3(uLightPos.x * aspect, uLightPos.y, uLightPos.z);
+  // 3D virtual key + rim relighting from estimated Sobel depth normals
+  vec3 fragPos = vec3(uv.x * imgAspect, uv.y, depth * 0.45);
+  vec3 lightPosA = vec3(uLightPos.x * imgAspect, uLightPos.y, uLightPos.z);
   vec3 lightVec = lightPosA - fragPos;
   float dist = length(lightVec);
   vec3 L = lightVec / max(dist, 1e-4);
@@ -208,23 +255,39 @@ void main() {
   float atten = 1.0 / (1.0 + dist * dist * 0.9);
 
   float diff = max(dot(normal, L), 0.0);
-  // Clamp pow bases away from 0.0 (GLSL ES 3.00 leaves pow(0.0, y) undefined on mobile GPUs)
   float spec = pow(max(dot(normal, H), 1e-4), 28.0) * uSpecular;
   float fresnel = pow(max(1.0 - max(dot(normal, V), 0.0), 1e-4), 2.5);
   float rim = fresnel * uRimIntensity * smoothstep(0.2, 0.85, depth);
 
-  vec3 lit = col * (uAmbient + diff * uLightColor * uLightIntensity * atten * 0.95)
-           + uLightColor * spec * uLightIntensity * atten * 0.42
-           + vec3(0.32, 0.72, 1.0) * rim * 0.5;
+  // Inside protected label region, keep lighting sweep gentler & specular soft so small ink stays razor readable
+  float labelLightScale = mix(1.0, 0.42, pMask);
+  float labelSpecScale = mix(1.0, 0.22, pMask);
+  float labelAmbient = mix(uAmbient, max(uAmbient, 0.86), pMask);
+
+  vec3 lit = col * (labelAmbient + diff * uLightColor * uLightIntensity * atten * 0.95 * labelLightScale)
+           + uLightColor * spec * uLightIntensity * atten * 0.42 * labelSpecScale
+           + vec3(0.32, 0.72, 1.0) * rim * 0.5 * mix(1.0, 0.2, pMask);
 
   // Split divider line
-  if (uViewMode == 3 && abs(vUv.x - uSplitX) < px.x * 2.0) {
+  if (uViewMode == 3 && abs(imgUv.x - uSplitX) < px.x * 2.0) {
     lit = vec3(0.96, 0.62, 0.04);
   }
 
-  // Subtle focus reticle ring after click-to-refocus (scaled to viewport)
+  // Optional Label Guard outline preview (hidden automatically during exports)
+  if (uProductSafe > 0.5 && uShowProtectOverlay > 0.5) {
+    bool inX = centered.x >= uProtectRect.x && centered.x <= uProtectRect.z;
+    bool inY = centered.y >= uProtectRect.y && centered.y <= uProtectRect.w;
+    bool onBorder = (inY && (abs(centered.x - uProtectRect.x) < px.x * 2.5 || abs(centered.x - uProtectRect.z) < px.x * 2.5))
+                 || (inX && (abs(centered.y - uProtectRect.y) < px.y * 2.5 || abs(centered.y - uProtectRect.w) < px.y * 2.5));
+    if (onBorder) {
+      float dash = step(0.5, fract((centered.x + centered.y) * 28.0));
+      lit = mix(lit, vec3(0.20, 0.83, 0.60), dash * 0.9);
+    }
+  }
+
+  // Subtle focus reticle ring after click-to-refocus
   if (uShowReticle > 0.5) {
-    vec2 diffP = (vUv - uReticlePos) * uResolution;
+    vec2 diffP = (imgUv - uReticlePos) * uImageSize;
     float rDist = length(diffP);
     float ringR = minDim * 0.032;
     float ringW = max(1.2, minDim * 0.0022);
@@ -233,9 +296,7 @@ void main() {
     }
   }
 
-  // Subtle optical vignette
-  lit *= mix(0.88, 1.0, vig);
-
+  lit *= mix(0.90, 1.0, vig);
   fragColor = vec4(clamp(lit, 0.0, 1.0), 1.0);
 }
 `;
@@ -267,6 +328,8 @@ export class WebGLDepthStage {
   private lastDepthCanvas: HTMLCanvasElement | null = null;
   private lastTextCanvas: HTMLCanvasElement | null = null;
   private lastParams: RenderParams | null = null;
+  private imageWidth = 960;
+  private imageHeight = 640;
   private onContextState?: (lost: boolean, message?: string) => void;
   public isWebGL2 = false;
   public lastError: string | null = null;
@@ -345,18 +408,18 @@ export class WebGLDepthStage {
       this.colorTex = this.createTexture(gl);
       this.depthTex = this.createTexture(gl);
       this.textTex = this.createTexture(gl);
-      // Upload 1x1 transparent placeholder so textTex is always valid before first setTextSource
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, this.textTex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
 
       this.uniforms.clear();
       const names = [
-        'uColor', 'uDepth', 'uText', 'uResolution', 'uCam', 'uCamZoom', 'uParallax',
+        'uColor', 'uDepth', 'uText', 'uResolution', 'uImageSize', 'uCam', 'uCamZoom', 'uParallax',
         'uFocusZ', 'uAperture', 'uLightPos', 'uLightColor', 'uLightIntensity',
         'uAmbient', 'uSpecular', 'uRimIntensity', 'uNormalStrength', 'uMistDensity',
         'uMistColor', 'uTextEnabled', 'uTextZ', 'uTextOpacity', 'uViewMode', 'uSplitX',
         'uShowReticle', 'uReticlePos',
+        'uProductSafe', 'uProtectRect', 'uProtectFeather', 'uShowProtectOverlay',
       ];
       for (const n of names) {
         this.uniforms.set(n, gl.getUniformLocation(prog, n));
@@ -393,6 +456,8 @@ export class WebGLDepthStage {
 
   public setColorSource(source: HTMLCanvasElement) {
     this.lastColorCanvas = source;
+    this.imageWidth = Math.max(1, source.width);
+    this.imageHeight = Math.max(1, source.height);
     if (!this.gl || !this.colorTex || this.contextLost || this.gl.isContextLost()) return;
     if (source.width <= 0 || source.height <= 0) return;
     const gl = this.gl;
@@ -435,6 +500,7 @@ export class WebGLDepthStage {
 
     const modeMap: Record<ViewMode, number> = { studio: 0, depth: 1, normals: 2, split: 3 };
     gl.uniform2f(this.uniforms.get('uResolution')!, this.canvas.width, this.canvas.height);
+    gl.uniform2f(this.uniforms.get('uImageSize')!, this.imageWidth, this.imageHeight);
     gl.uniform2f(this.uniforms.get('uCam')!, p.camX, p.camY);
     gl.uniform1f(this.uniforms.get('uCamZoom')!, p.camZoom);
     gl.uniform1f(this.uniforms.get('uParallax')!, p.parallaxStrength);
@@ -456,6 +522,16 @@ export class WebGLDepthStage {
     gl.uniform1f(this.uniforms.get('uSplitX')!, p.splitX);
     gl.uniform1f(this.uniforms.get('uShowReticle')!, p.showReticle ? 1 : 0);
     gl.uniform2f(this.uniforms.get('uReticlePos')!, p.reticleX, p.reticleY);
+    gl.uniform1f(this.uniforms.get('uProductSafe')!, p.productSafe ? 1 : 0);
+    gl.uniform4f(
+      this.uniforms.get('uProtectRect')!,
+      p.protectRect[0],
+      p.protectRect[1],
+      p.protectRect[2],
+      p.protectRect[3]
+    );
+    gl.uniform1f(this.uniforms.get('uProtectFeather')!, p.protectFeather);
+    gl.uniform1f(this.uniforms.get('uShowProtectOverlay')!, p.showProtectOverlay ? 1 : 0);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
